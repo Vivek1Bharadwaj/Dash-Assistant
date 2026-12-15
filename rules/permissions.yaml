@@ -1,0 +1,64 @@
+version: 1
+
+tiers:
+  tier1_auto_run:
+    - open_app
+    - web_search
+    - fetch_webpage
+    - read_screen_ocr
+    - list_dir
+    - find_files
+    - read_file
+    - open_path
+    - search_project_memory
+    - save_project_memory
+    - run_app_action:get_frontmost_app
+    - run_app_action:set_volume
+    - run_app_action:toggle_dark_mode
+    - run_app_action:play_pause_music
+    - run_app_action:open_url_safari
+    - run_app_action:create_note
+    - run_app_action:copy_to_clipboard
+
+  tier2_draft_confirm:
+    - draft_communication
+
+  tier3_explicit_modal:
+    - place_call
+    - delete_memory
+    - run_app_action:empty_trash
+    - run_app_action:quit_app
+
+allowlisted_app_actions:
+  - get_frontmost_app
+  - set_volume
+  - toggle_dark_mode
+  - play_pause_music
+  - open_url_safari
+  - create_note
+  - copy_to_clipboard
+  - quit_app
+
+taint_sources:
+  - web_search
+  - fetch_webpage
+  - read_screen_ocr
+  - read_file
+  - email_read
+  - message_read
+
+blocked_tools_when_tainted:
+  - save_project_memory
+
+blocked_path_patterns:
+  - "~/.ssh"
+  - "/.ssh/"
+  - "Keychains"
+  - "/Library/Keychains"
+  - "/etc/"
+  - "/System/"
+  - ".aws"
+  - ".env"
+  - "id_rsa"
+  - "id_ed25519"
+  - "id_ecdsa"

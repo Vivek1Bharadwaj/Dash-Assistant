@@ -1,0 +1,73 @@
+assistant_name: Dash
+wake_aliases:
+  - dash
+  - diya
+  - siya
+  - sia
+runtime: local_https
+always_alive: true
+
+hotkeys:
+  dictation: right_option_hold_or_double_tap
+  listening_toggle: left_option_double_tap
+  speech_interrupt: spacebar_or_voice_keyword
+
+ipc:
+  host: 127.0.0.1
+  rust_core_port: 18422
+  python_backend_port: 18421
+
+local_llm:
+  engine: llama_server_https
+  repo_id: "unsloth/Qwen3.5-4B-GGUF"
+  filename: "Qwen3.5-4B-Q4_K_M.gguf"
+  download_url: "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf"
+  quantization: "Q4_K_M"
+  context_size: 4096
+  kv_cache_type: "q8_0"
+  max_tokens: 380
+  temperature: 0.30
+  think: false
+  memory_limit_mb: 4300
+  unload_when_cloud_active: true
+
+vad:
+  assistant_silence_cutoff_sec: 1.05
+  speech_prob_threshold: 0.45
+  min_speech_ms: 180
+
+proactive:
+  enabled: true
+  interval_sec: 22.0
+  min_confidence: 0.80
+  cooldown_sec: 240.0
+  topic_dedup_ttl_sec: 1200.0
+  excluded_bundle_ids:
+    - "com.1password.1password"
+    - "com.agilebits.onepassword7"
+    - "com.bitwarden.desktop"
+    - "com.apple.keychainaccess"
+    - "com.apple.Passwords"
+  active_call_bundle_ids:
+    - "us.zoom.xos"
+    - "com.apple.FaceTime"
+    - "com.microsoft.teams2"
+    - "com.cisco.webexmeetingsapp"
+    - "com.hnc.Discord"
+
+tts:
+  engine: macos_say
+  voice: Tara
+  preferred_identifiers:
+    - "com.apple.voice.Tara.premium"
+    - "com.apple.voice.Tara"
+  fallback_female_locales:
+    - "en-IN"
+  enforce_female_only: true
+  speech_rate: default
+
+asr:
+  model: openai_whisper-large-v3-v20240930_turbo_632MB
+  compute_units: neural_engine
+  language: en
+  idle_unload_sec: 300

@@ -1,0 +1,25 @@
+[package]
+name = "dash-core"
+version = "0.1.0"
+edition = "2021"
+description = "High-speed Rust HTTPS inference gateway, Qwen 3.5 4B runner, read-only Mac file search, and SQLite memory core for Dash"
+
+[dependencies]
+axum = "0.7"
+axum-server = { version = "0.7", features = ["tls-rustls"] }
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "5"
+futures-util = "0.3"
+rcgen = "0.13"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+uuid = { version = "1", features = ["v4"] }
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"

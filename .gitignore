@@ -1,0 +1,10 @@
+dist/
+rust-core/target/
+swift-app/.build/
+python-backend/.venv/
+python-backend/**/__pycache__/
+.pytest_cache/
+*.bak-*
+*.log
+.env
+.DS_Store

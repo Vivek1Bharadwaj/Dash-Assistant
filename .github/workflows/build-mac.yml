@@ -1,0 +1,39 @@
+name: Build macOS Dash
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native dependencies
+        run: brew install llama.cpp uv
+
+      - name: Setup Rust and test dash-core
+        run: |
+          cargo test --manifest-path rust-core/Cargo.toml
+          cargo build --release --manifest-path rust-core/Cargo.toml
+
+      - name: Setup Python backend and run pytest
+        run: |
+          uv venv python-backend/.venv --python 3.11
+          uv pip install --python python-backend/.venv/bin/python -e python-backend pytest pyobjc-framework-Quartz
+          python-backend/.venv/bin/python -m pytest python-backend/tests -v
+
+      - name: Build and verify Swift app
+        run: |
+          swift build --package-path swift-app -c release
+          swift-app/.build/release/Dash --verify-logic
+
+      - name: Package self-contained macOS DMG
+        run: ./scripts/build_dmg.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Dash-mac-arm64
+          path: dist/Dash.dmg
