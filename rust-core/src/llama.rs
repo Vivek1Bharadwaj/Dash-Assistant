@@ -381,12 +381,14 @@ impl LlamaRunner {
             &self.tls.key_path.to_string_lossy(),
             "-c",
             &clamped_ctx.to_string(),
+            "-t",
+            "4",
             "-b",
             "512",
             "-ub",
             "256",
             "--cache-ram",
-            "64",
+            "0",
             "-ctk",
             "q8_0",
             "-ctv",
@@ -501,17 +503,39 @@ fn pick_free_port() -> Result<u16, String> {
     Ok(port)
 }
 
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct RusageInfoV4 {
+    ri_uuid: [u8; 16],
+    ri_user_time: u64,
+    ri_system_time: u64,
+    ri_pkg_idle_wkups: u64,
+    ri_interrupt_wkups: u64,
+    ri_pageins: u64,
+    ri_wired_size: u64,
+    ri_resident_size: u64,
+    ri_phys_footprint: u64,
+    _rest: [u64; 27],
+}
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut std::ffi::c_void) -> i32;
+}
+
 pub fn read_rss_mb(pid: u32) -> f64 {
-    let out = Command::new("/bin/ps")
-        .args(["-o", "rss=", "-p", &pid.to_string()])
-        .output();
-    if let Ok(o) = out {
-        if o.status.success() {
-            let kb: f64 = String::from_utf8_lossy(&o.stdout)
-                .trim()
-                .parse()
-                .unwrap_or(0.0);
-            return (kb / 1024.0 * 10.0).round() / 10.0;
+    #[cfg(target_os = "macos")]
+    {
+        if pid == 0 {
+            return 0.0;
+        }
+        let mut info = std::mem::MaybeUninit::<RusageInfoV4>::zeroed();
+        // RUSAGE_INFO_V4 = 4
+        let rc = unsafe { proc_pid_rusage(pid as i32, 4, info.as_mut_ptr() as *mut std::ffi::c_void) };
+        if rc == 0 {
+            let info = unsafe { info.assume_init() };
+            let mb = (info.ri_phys_footprint as f64) / (1024.0 * 1024.0);
+            return (mb * 10.0).round() / 10.0;
         }
     }
     0.0
@@ -532,5 +556,8 @@ mod tests {
         let good = dir.path().join("good.gguf");
         fs::write(&good, b"GGUF\x03\x00\x00\x00").unwrap();
         assert!(has_valid_gguf_header(&good));
+
+        let self_mb = read_rss_mb(std::process::id());
+        assert!(self_mb > 0.0 && self_mb < 2048.0, "unexpected self_mb={self_mb}");
     }
 }

@@ -44,17 +44,69 @@ from tools import (
 )
 
 
-THINK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
+THINK_RE = re.compile(r"<think>[\s\S]*?(?:</think>|$)", re.IGNORECASE)
+TOOL_XML_BLOCK_RE = re.compile(r"<(?:tool_call|toolcall)\b[^>]*>[\s\S]*?(?:</(?:tool_call|toolcall)>|$)", re.IGNORECASE)
+FUNC_XML_BLOCK_RE = re.compile(r"<function\s*=[\s\S]*?(?:</function>|$)", re.IGNORECASE)
+STRAY_TOOL_TAG_RE = re.compile(r"</?(?:tool_call|toolcall|function|parameter)(?:\b[^>]*)?>?", re.IGNORECASE)
+
+
+def _strip_json_tool_blobs(text: str) -> str:
+    """Removes standalone or trailing JSON objects/arrays that represent serialized tool calls."""
+    s = (text or "").strip()
+    if not s:
+        return ""
+    decoder = json.JSONDecoder()
+    out: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch in "{[":
+            try:
+                obj, end_rel = decoder.raw_decode(s[i:])
+                is_tool_json = False
+                if isinstance(obj, dict) and (
+                    ("name" in obj and ("arguments" in obj or "parameters" in obj or "input" in obj))
+                    or "tool_calls" in obj
+                    or "tool_call" in obj
+                    or "functionCall" in obj
+                ):
+                    is_tool_json = True
+                elif isinstance(obj, list) and obj and all(
+                    isinstance(item, dict) and ("name" in item or "function" in item or "tool_calls" in item)
+                    for item in obj
+                ):
+                    is_tool_json = True
+                if is_tool_json:
+                    i += end_rel
+                    continue
+            except json.JSONDecodeError:
+                pass
+        out.append(ch)
+        i += 1
+    return "".join(out).strip()
+
+
+def strip_tool_artifacts(text: str) -> str:
+    t = TOOL_XML_BLOCK_RE.sub(" ", text or "")
+    t = FUNC_XML_BLOCK_RE.sub(" ", t)
+    t = STRAY_TOOL_TAG_RE.sub(" ", t)
+    t = _strip_json_tool_blobs(t)
+    return re.sub(r"\n{3,}", "\n\n", t).strip()
 
 
 def strip_think(text: str) -> str:
     cleaned = THINK_RE.sub("", text or "")
-    return cleaned.strip()
+    return strip_tool_artifacts(cleaned)
 
 
 def clean_spoken_reply(text: str) -> str:
-    t = strip_think(text)
-    t = re.sub(r"```[\s\S]*?```", " ", t)
+    t = THINK_RE.sub("", text or "")
+    t = TOOL_XML_BLOCK_RE.sub(" ", t)
+    t = FUNC_XML_BLOCK_RE.sub(" ", t)
+    t = re.sub(r"```(?:json)?\s*([\s\S]*?)```", lambda m: " " if ('"name"' in m.group(1) or "tool_call" in m.group(1)) else " ", t)
+    t = _strip_json_tool_blobs(t)
+    t = STRAY_TOOL_TAG_RE.sub(" ", t)
     t = re.sub(r"[`*_#>]", "", t)
     t = re.sub(r"\s+", " ", t).strip()
     return t
@@ -290,6 +342,63 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 
+KNOWN_TOOL_NAMES = {t["function"]["name"] for t in TOOL_SCHEMAS}
+
+
+def _extract_inline_tool_calls(raw_text: str) -> list[dict[str, Any]]:
+    """Recovers explicit <tool_call> or JSON function calls if local LLM put them in content instead of tool_calls."""
+    text = THINK_RE.sub("", raw_text or "").strip()
+    if not text:
+        return []
+    recovered: list[dict[str, Any]] = []
+
+    for m in re.finditer(r"<function\s*=\s*([a-zA-Z0-9_]+)\s*>([\s\S]*?)(?:</function>|</tool_call>|$)", text, re.IGNORECASE):
+        name = m.group(1).strip()
+        if name not in KNOWN_TOOL_NAMES:
+            continue
+        body = m.group(2)
+        args: dict[str, Any] = {}
+        for pm in re.finditer(r"<parameter\s*=\s*([a-zA-Z0-9_]+)\s*>([\s\S]*?)</parameter>", body, re.IGNORECASE):
+            val_raw = pm.group(2).strip()
+            try:
+                args[pm.group(1).strip()] = json.loads(val_raw)
+            except Exception:
+                args[pm.group(1).strip()] = val_raw
+        recovered.append({
+            "id": f"call_inline_{len(recovered)}",
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)},
+        })
+    if recovered:
+        return recovered
+
+    decoder = json.JSONDecoder()
+    i = 0
+    while i < len(text):
+        if text[i] in "{[":
+            try:
+                obj, end_rel = decoder.raw_decode(text[i:])
+                i += end_rel
+                items = obj if isinstance(obj, list) else [obj]
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    name = str(item.get("name") or item.get("tool") or "").strip()
+                    if name in KNOWN_TOOL_NAMES:
+                        raw_args = item.get("arguments") or item.get("parameters") or item.get("input") or {}
+                        args = raw_args if isinstance(raw_args, dict) else {}
+                        recovered.append({
+                            "id": f"call_inline_{len(recovered)}",
+                            "type": "function",
+                            "function": {"name": name, "arguments": json.dumps(args)},
+                        })
+                continue
+            except json.JSONDecodeError:
+                pass
+        i += 1
+    return recovered
+
+
 class TurnRequest(BaseModel):
     text: str
     mode: str = "ask"
@@ -487,18 +596,27 @@ class BackendRuntime:
         messages.append({"role": "user", "content": final_user_content})
 
         tool_events: list[dict[str, Any]] = []
-        max_steps = 4
+        max_steps = 5
         final_reply = ""
         provider_used = req.provider or ""
+        failed_call_counts: dict[str, int] = {}
+        last_tool_error = ""
 
         try:
             for step in range(max_steps):
+                is_final_synthesis = step == max_steps - 1
+                step_messages = list(messages)
+                if is_final_synthesis and tool_events:
+                    step_messages.append({
+                        "role": "system",
+                        "content": "Respond directly to the user in plain natural text only. Do NOT output JSON, XML, or <tool_call> syntax.",
+                    })
                 try:
                     completion = await self.core.chat_completion(
-                        messages=messages,
+                        messages=step_messages,
                         provider=req.provider,
                         model=req.model,
-                        tools=TOOL_SCHEMAS if step < max_steps - 1 else None,
+                        tools=TOOL_SCHEMAS if not is_final_synthesis else None,
                         max_tokens=380 if req.spoken_output else 1200,
                         temperature=0.3,
                         image_data_url=req.image_data_url if step == 0 else None,
@@ -508,14 +626,26 @@ class BackendRuntime:
                 provider_used = str(completion.get("model") or provider_used or "local")
                 choice = (completion.get("choices") or [{}])[0]
                 msg = choice.get("message") or {}
+                raw_content = str(msg.get("content") or "")
                 tool_calls = msg.get("tool_calls") or []
 
+                if not tool_calls and not is_final_synthesis:
+                    tool_calls = _extract_inline_tool_calls(raw_content)
+
                 if not tool_calls:
-                    raw_reply = str(msg.get("content") or "").strip()
-                    final_reply = clean_spoken_reply(raw_reply) if req.spoken_output else strip_think(raw_reply)
+                    raw_reply = raw_content.strip()
+                    cleaned = clean_spoken_reply(raw_reply) if req.spoken_output else strip_think(raw_reply)
+                    if not cleaned and last_tool_error:
+                        cleaned = f"I couldn't complete that because {last_tool_error}"
+                    final_reply = cleaned
                     break
 
-                messages.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": tool_calls})
+                messages.append({
+                    "role": "assistant",
+                    "content": strip_tool_artifacts(raw_content) if raw_content else "",
+                    "tool_calls": tool_calls,
+                })
+                abort_to_user = False
                 for call in tool_calls:
                     fn = call.get("function") or {}
                     tool_name = str(fn.get("name") or "")
@@ -534,7 +664,7 @@ class BackendRuntime:
                         )
                     except Exception as exc:
                         decision = GateDecision(decision="ALLOW", tier=1)
-                        out = {"error": redact_secrets(str(exc))}
+                        out = {"ok": False, "error": redact_secrets(str(exc))}
 
                     if decision.decision == "CONFIRM":
                         self._prune_pending_conversations()
@@ -554,7 +684,17 @@ class BackendRuntime:
                             "reason": decision.reason,
                         }
 
-                    tool_payload = {"error": decision.reason} if decision.decision == "BLOCK" else out
+                    tool_payload: dict[str, Any] | Any = {"error": decision.reason} if decision.decision == "BLOCK" else out
+                    if isinstance(tool_payload, dict) and tool_payload.get("error"):
+                        last_tool_error = str(tool_payload["error"])
+                        fail_key = f"{tool_name}:{json.dumps(parsed_args, sort_keys=True)}"
+                        failed_call_counts[fail_key] = failed_call_counts.get(fail_key, 0) + 1
+                        if tool_payload.get("permission_denied") or failed_call_counts[fail_key] >= 2:
+                            tool_payload = dict(tool_payload)
+                            tool_payload["instruction"] = "Do NOT call this tool again in this turn. Tell the user the exact error concisely in plain English without any JSON or XML tags."
+                            if tool_payload.get("permission_denied") and tool_name == "read_screen_ocr":
+                                abort_to_user = True
+
                     tool_events.append({
                         "tool": tool_name,
                         "args": {k: redact_secrets(str(v)) for k, v in parsed_args.items()},
@@ -567,8 +707,12 @@ class BackendRuntime:
                         "content": json.dumps(tool_payload, ensure_ascii=False)[:4500],
                     })
 
+                if abort_to_user and last_tool_error:
+                    final_reply = clean_spoken_reply(last_tool_error) if req.spoken_output else last_tool_error
+                    break
+
             if not final_reply:
-                final_reply = "Done."
+                final_reply = f"I couldn't complete that because {last_tool_error}" if last_tool_error else "Done."
 
             try:
                 await self.core.post(
@@ -745,7 +889,8 @@ def create_app(runtime: BackendRuntime | None = None) -> FastAPI:
         sys_prompt = rt.rules.build_system_prompt(mode="proactive", spoken_output=True, active_app=req.active_app)
         prompt = (
             f"App: {req.active_app}\nWindow: {req.window_title}\n"
-            f"Visible screen text:\n{req.ocr_text[:2000]}\n\n"
+            f"Visible screen text:\n{req.ocr_text[:1200]}\n\n"
+            "If there is meaningful task, article, code, or app content visible, give a brief natural 1-sentence spoken remark/tip relevant to what they are doing. "
             "Respond ONLY with JSON: {\"should_speak\": bool, \"confidence\": float, \"message\": string}."
         )
         try:

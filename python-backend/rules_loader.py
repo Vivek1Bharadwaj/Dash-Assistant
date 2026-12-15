@@ -74,7 +74,7 @@ class RulesBundle:
             "guide": "Guide mode: give clear, sequential, screen-grounded steps (Step 1, Step 2...) matching what is visible on the user's Mac.",
             "hands": "Hands mode: plan and explain safe GUI automation steps carefully. Ask confirmation before irreversible UI actions or messaging.",
             "dictate": "Return clean, accurately punctuated text only.",
-            "proactive": "Offer one genuinely helpful, concise nudge based strictly on visible screen context; return SILENT if nothing warrants interrupting.",
+            "proactive": "Talk-first companion mode: look at what the user is reading or working on and proactively speak one concise, engaging, helpful sentence directly related to their current screen task (under 20 words); set should_speak=false only if screen text is blank, repetitive UI chrome, or private.",
         }
         speech_note = (
             "SPOKEN OUTPUT MODE: Keep your reply concise (1 to 2 natural spoken sentences), with clean punctuation and NO markdown, bullets, emojis, code fences, or raw paths."

@@ -37,6 +37,14 @@ pub struct ProviderModels {
     pub smart: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_proactive_interval_sec() -> u32 {
+    40
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileSettings {
     pub provider: String, // "local" | "gemini" | "openai" | "anthropic" | "nvidia"
@@ -47,8 +55,12 @@ pub struct ProfileSettings {
     pub island_mode: bool,
     pub notch_mode: bool,
     pub hide_from_capture: bool,
+    #[serde(default = "default_true")]
+    pub hide_dock_icon: bool,
     pub sounds: bool,
     pub proactive: bool,
+    #[serde(default = "default_proactive_interval_sec")]
+    pub proactive_interval_sec: u32,
     pub diary_enabled: bool,
     pub local_context_size: u32,
     pub unload_local_when_cloud: bool,
@@ -106,8 +118,10 @@ impl Default for ProfileSettings {
             island_mode: false,
             notch_mode: true,
             hide_from_capture: false,
+            hide_dock_icon: true,
             sounds: true,
             proactive: true,
+            proactive_interval_sec: 40,
             diary_enabled: true,
             local_context_size: 4096,
             unload_local_when_cloud: true,
@@ -132,8 +146,10 @@ pub struct PublicProfileSettings {
     pub island_mode: bool,
     pub notch_mode: bool,
     pub hide_from_capture: bool,
+    pub hide_dock_icon: bool,
     pub sounds: bool,
     pub proactive: bool,
+    pub proactive_interval_sec: u32,
     pub diary_enabled: bool,
     pub local_context_size: u32,
     pub unload_local_when_cloud: bool,
@@ -162,8 +178,10 @@ impl ProfileSettings {
             island_mode: self.island_mode,
             notch_mode: self.notch_mode,
             hide_from_capture: self.hide_from_capture,
+            hide_dock_icon: self.hide_dock_icon,
             sounds: self.sounds,
             proactive: self.proactive,
+            proactive_interval_sec: self.proactive_interval_sec.clamp(20, 180),
             diary_enabled: self.diary_enabled,
             local_context_size: self.local_context_size,
             unload_local_when_cloud: self.unload_local_when_cloud,
@@ -851,6 +869,8 @@ mod tests {
         let (prof, settings) = db.active_profile().unwrap();
         assert_eq!(prof.id, "default");
         assert_eq!(settings.provider, "local");
+        assert!(settings.hide_dock_icon);
+        assert_eq!(settings.proactive_interval_sec, 40);
 
         let fact = db.add_memory("note", "my password is supersecret123", "you").unwrap();
         assert!(fact.sensitive);

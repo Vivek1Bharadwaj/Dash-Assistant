@@ -302,28 +302,35 @@ enum RuntimeSelfTest {
         hkEdge.routeModifierFlags(keyCode: kVK_RightOption, rawFlags: 0x00000000, hasOption: false, hasOtherMods: false, uptime: 50.30)
         RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
 
-        // Verify Knot layout anchoring in all four quadrants & Pill has no thinking/loading state.
+        // Verify Knot layout anchoring in all four quadrants, fast auto-roam target geometry, Stop toggle, & manual drag preservation.
         let screenRect = NSRect(x: 0, y: 0, width: 1440, height: 900)
         let topLeftLayout = KnotOverlayWindow.computeFloatingLayout(knotCenter: NSPoint(x: 90, y: 820), visibleFrame: screenRect, hasCards: true)
         let bottomRightLayout = KnotOverlayWindow.computeFloatingLayout(knotCenter: NSPoint(x: 1350, y: 90), visibleFrame: screenRect, hasCards: true)
         let knotLayoutOk = !topLeftLayout.knotOnRight && topLeftLayout.cardsBelow && bottomRightLayout.knotOnRight && !bottomRightLayout.cardsBelow
 
-        let humWav0 = SpeechOutputManager.synthesizeThinkingHumWav(variant: 0)
-        let humWav1 = SpeechOutputManager.synthesizeThinkingHumWav(variant: 1)
-        var humPeak: Int16 = 0
-        if humWav0.count > 44 {
-            humWav0.subdata(in: 44..<humWav0.count).withUnsafeBytes { raw in
-                let samples = raw.bindMemory(to: Int16.self)
-                for s in samples {
-                    let absVal = s == Int16.min ? Int16.max : abs(s)
-                    if absVal > humPeak { humPeak = absVal }
-                }
-            }
-        }
-        let humOk = humWav0.count > 80000
-            && humWav1.count > 95000
-            && humPeak >= 5000
-            && String(data: humWav0.prefix(4), encoding: .ascii) == "RIFF"
+        let roamStart = NSPoint(x: 1350, y: 95)
+        let roamTarget = KnotOverlayWindow.pickNextRoamTarget(from: roamStart, visibleFrame: screenRect)
+        let roamDist = hypot(roamTarget.x - roamStart.x, roamTarget.y - roamStart.y)
+        let avoidsPillZone = !(abs(roamTarget.x - screenRect.midX) < 145 && roamTarget.y < screenRect.minY + 115)
+        let knotRoamTargetOk = roamDist >= 220.0 && avoidsPillZone && screenRect.contains(roamTarget)
+
+        let speechSanitizeOk = SpeechOutputManager.normalizeSpeechText("Checking now. <tool_call><function=read_screen_ocr></function></tool_call>").trimmingCharacters(in: .whitespacesAndNewlines) == "Checking now."
+            && SpeechOutputManager.normalizeSpeechText("{\"name\": \"read_screen_ocr\", \"arguments\": {}}").isEmpty
+            && SpeechOutputManager.normalizeSpeechText("Ready <toolcall <function=readscreenocr </function </toolcall").trimmingCharacters(in: .whitespacesAndNewlines) == "Ready."
+
+        let cueChoicesOk = SpeechOutputManager.pickThinkingCueChoice(roll: 0) == .waitLetMeThink
+            && SpeechOutputManager.pickThinkingCueChoice(roll: 1) == .hmmWorkingOnIt
+            && SpeechOutputManager.pickThinkingCueChoice(roll: 2) == .silence
+            && ThinkingCueChoice.waitLetMeThink.phrase == "Wait! Lemme think."
+            && ThinkingCueChoice.hmmWorkingOnIt.phrase == "Hmm, I'm working on it."
+            && ThinkingCueChoice.silence.phrase == nil
+        let cue1Bytes = SpeechOutputManager.renderPhraseToAudioData("Wait! Lemme think.", preferredVoice: synth.voiceName).count
+        let cue2Bytes = SpeechOutputManager.renderPhraseToAudioData("Hmm, I'm working on it.", preferredVoice: synth.voiceName).count
+        let humOk = cueChoicesOk && cue1Bytes > 2000 && cue2Bytes > 2000
+
+        let legacySettingsJson = #"{"provider":"local"}"#.data(using: .utf8)!
+        let decodedDefaults = try? JSONDecoder().decode(AppSettings.self, from: legacySettingsJson)
+        let settingsDefaultOk = (decodedDefaults?.hideDockIcon == true) && (decodedDefaults?.proactiveIntervalSec == 40)
 
         var knotDragOk = true
         if !NSScreen.screens.isEmpty {
@@ -331,14 +338,18 @@ enum RuntimeSelfTest {
             let oldHas = defaults.object(forKey: "DashKnotHasCustomCenter")
             let oldX = defaults.object(forKey: "DashKnotCustomCenterX")
             let oldY = defaults.object(forKey: "DashKnotCustomCenterY")
+            let oldRoam = defaults.object(forKey: KnotOverlayWindow.autoRoamEnabledKey)
             defer {
                 if let oldHas { defaults.set(oldHas, forKey: "DashKnotHasCustomCenter") } else { defaults.removeObject(forKey: "DashKnotHasCustomCenter") }
                 if let oldX { defaults.set(oldX, forKey: "DashKnotCustomCenterX") } else { defaults.removeObject(forKey: "DashKnotCustomCenterX") }
                 if let oldY { defaults.set(oldY, forKey: "DashKnotCustomCenterY") } else { defaults.removeObject(forKey: "DashKnotCustomCenterY") }
+                if let oldRoam { defaults.set(oldRoam, forKey: KnotOverlayWindow.autoRoamEnabledKey) } else { defaults.removeObject(forKey: KnotOverlayWindow.autoRoamEnabledKey) }
             }
             defaults.removeObject(forKey: "DashKnotHasCustomCenter")
             let testState = DashAppState()
+            testState.knotAutoRoamEnabled = false
             let panel = KnotOverlayWindow(state: testState)
+            defer { panel.stopAutoRoam() }
             let startOrigin = panel.frame.origin
             panel.beginKnotDrag(startMouse: NSPoint(x: 1200, y: 120))
             panel.dragKnot(to: NSPoint(x: 800, y: 420))
@@ -347,6 +358,7 @@ enum RuntimeSelfTest {
             knotDragOk = abs(draggedOrigin.x - startOrigin.x) > 50
                 && abs(draggedOrigin.y - startOrigin.y) > 50
                 && !testState.showAskField
+                && !testState.knotAutoRoamEnabled
         }
 
         let pillVm = PillViewModel()
@@ -377,12 +389,15 @@ enum RuntimeSelfTest {
             && shiftBlockedOk
             && dualReleaseLeft == 1
             && knotLayoutOk
+            && knotRoamTargetOk
             && knotDragOk
             && pillIdleOk
+            && speechSanitizeOk
             && humOk
+            && settingsDefaultOk
             && footprintOk
             && echoFilteredOk
-        print("verifyLogic: alive=\(aliveToggled) ptt=(\(pttStarted),\(pttEnded)) locked=\(lockedToggled) cancel=\(cancelled) space=\(spaced) wake=\(wakeOk) brand=\(brandOk) smartModel=\(smartModelOk) migrate=\(migrationOk) vad=\(vadOk) voice=(\(synth.voiceName),\(synth.bytes)B) shiftGuard=\(shiftBlockedOk) dualOpt=\(dualReleaseLeft) knot=\(knotLayoutOk) knotDrag=\(knotDragOk) pillIdle=\(pillIdleOk) hum=\(humOk) memMB=\(selfFootprintMb) echo=\(echoFilteredOk) => \(passed)")
+        print("verifyLogic: alive=\(aliveToggled) ptt=(\(pttStarted),\(pttEnded)) locked=\(lockedToggled) cancel=\(cancelled) space=\(spaced) wake=\(wakeOk) brand=\(brandOk) smartModel=\(smartModelOk) migrate=\(migrationOk) vad=\(vadOk) voice=(\(synth.voiceName),\(synth.bytes)B) shiftGuard=\(shiftBlockedOk) dualOpt=\(dualReleaseLeft) knot=\(knotLayoutOk) knotRoam=\(knotRoamTargetOk) knotDrag=\(knotDragOk) pillIdle=\(pillIdleOk) speechSan=\(speechSanitizeOk) cues=\(humOk)(\(cue1Bytes)B,\(cue2Bytes)B) defaults=\(settingsDefaultOk) memMB=\(selfFootprintMb) echo=\(echoFilteredOk) => \(passed)")
         return passed
     }
 
@@ -417,6 +432,10 @@ enum RuntimeSelfTest {
         }
         rustProc.environment = rEnv
 
+        let ocrService = ScreenCaptureOCRService(dataDir: tmp, ipcToken: token)
+        ocrService.start()
+        defer { ocrService.stop() }
+
         let pyProc = Process()
         pyProc.executableURL = pyBin
         pyProc.currentDirectoryURL = pyDir
@@ -433,6 +452,8 @@ enum RuntimeSelfTest {
         pEnv["DASH_RULES_DIR"] = paths.resourcesDir.appendingPathComponent("rules").path
         pEnv["DASH_EMBEDDINGS_DIR"] = paths.resourcesDir.appendingPathComponent("memory/embeddings").path
         if let ocr = paths.ocrBin { pEnv["DASH_OCR_BIN"] = ocr.path }
+        pEnv["DASH_NATIVE_OCR_SOCK"] = ocrService.socketPathValue
+        pEnv["DASH_IPC_TOKEN"] = token
         pEnv["PYTHONPATH"] = pyDir.path
         pEnv["PYTHONDONTWRITEBYTECODE"] = "1"
         pyProc.environment = pEnv
@@ -495,8 +516,10 @@ enum RuntimeSelfTest {
             }
             let handsPing = await HandsController(binaryURL: paths.handsBin).runCommand("ping")
             let status = try await client.fetchModelStatus()
-            print("verifyRuntime: rust=true python=true hands_ping=\(handsPing.ok) blocked_ssh=\(blockedOk) model_name=\(status.modelName)")
-            return blockedOk && handsPing.ok
+            let nativeOcrPayload = await ocrService.captureAndOCR(promptIfMissing: false)
+            let nativeOcrWired = nativeOcrPayload.ok || nativeOcrPayload.permissionDenied || !nativeOcrPayload.error.isEmpty
+            print("verifyRuntime: rust=true python=true hands_ping=\(handsPing.ok) blocked_ssh=\(blockedOk) native_ocr_wired=\(nativeOcrWired) model_name=\(status.modelName)")
+            return blockedOk && handsPing.ok && nativeOcrWired
         } catch {
             fputs("verifyRuntime error: \(error)\n", stderr)
             return false
@@ -505,7 +528,8 @@ enum RuntimeSelfTest {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private static let hideDockDefaultsKey = "DashHideDockIcon"
     private let paths = RuntimePaths.discover()
     private let ipcToken = UUID().uuidString
     private let rustPort = RuntimePorts.pickFreeLoopbackPort(fallback: 18422)
@@ -523,12 +547,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let textInjector = TextInjector()
     private let proactiveWatcher = ProactiveWatcher()
     private lazy var handsController = HandsController(binaryURL: paths.handsBin)
+    private lazy var screenOCRService = ScreenCaptureOCRService(dataDir: paths.dataDir, ipcToken: ipcToken)
+    private var workspaceObserver: NSObjectProtocol?
 
     private lazy var pillPanel = FloatingPillPanel()
     private var pillViewModel: PillViewModel { pillPanel.viewModel }
     private var knotOverlay: KnotOverlayWindow?
     private var dashboardController: DashboardWindowController?
     private var statusItem: NSStatusItem?
+    private var statusModelItem: NSMenuItem?
+    private var statusModelToggleItem: NSMenuItem?
+    private var statusHideDockItem: NSMenuItem?
+    private var statusProactiveItem: NSMenuItem?
+    private var fastDownloadTask: Task<Void, Never>?
+    private var lastProactiveFingerprint: String = ""
 
     private let logger = Logger(subsystem: "com.dash.assistant", category: "runtime")
     private var rustProcess: Process?
@@ -550,6 +582,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var recentHistory: [[String: String]] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let hideDockAtLaunch = UserDefaults.standard.object(forKey: Self.hideDockDefaultsKey) as? Bool ?? true
+        NSApp.setActivationPolicy(hideDockAtLaunch ? .accessory : .regular)
         URLCache.shared = URLCache(memoryCapacity: 0, diskCapacity: 0, directory: nil)
         let logoURL = paths.resourcesDir.appendingPathComponent("resources/logo.png")
         let bundledLogo = paths.resourcesDir.appendingPathComponent("logo.png")
@@ -572,17 +606,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appState.handsReady = handsController.isAvailable
         refreshPermissionBadges()
 
+        screenOCRService.start()
+        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  let name = app.localizedName else { return }
+            Task { @MainActor [weak self] in
+                self?.screenOCRService.updateLastNonDashApp(name)
+            }
+        }
+
         knotOverlay?.showOverlay()
         pillPanel.showAboveDock()
         dashboardController?.showAndFocus()
+        speechManager.prewarmThinkingPhrasesIfNeeded()
 
         startSubprocessesAndBoot()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         isShuttingDown = true
         pollTimer?.invalidate()
         proactiveWatcher.stop()
+        knotOverlay?.stopAutoRoam()
+        if let obs = workspaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            workspaceObserver = nil
+        }
+        screenOCRService.stop()
         hotkeyManager.stop()
         audioManager.stopAlwaysAliveLoop()
         speechManager.stop()
@@ -656,17 +714,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let menu = NSMenu()
+        menu.delegate = self
         menu.addItem(withTitle: "Open Dash Dashboard", action: #selector(openDashboardMenu), keyEquivalent: "o")
         menu.addItem(withTitle: "Toggle Quick Ask", action: #selector(toggleQuickAskMenu), keyEquivalent: "k")
         menu.addItem(withTitle: "Toggle Always-Alive Mic (Left ⌥×2)", action: #selector(toggleAlwaysAliveMenu), keyEquivalent: "m")
         menu.addItem(withTitle: "Toggle Island Mode", action: #selector(toggleIslandMenu), keyEquivalent: "i")
+
+        let dockItem = NSMenuItem(title: "Hide Dock Icon (Menu Bar Only)", action: #selector(toggleHideDockMenu), keyEquivalent: "")
+        dockItem.state = appState.settings.hideDockIcon ? .on : .off
+        menu.addItem(dockItem)
+        statusHideDockItem = dockItem
+
+        let proItem = NSMenuItem(title: "Proactive Voice Agent", action: #selector(toggleProactiveMenu), keyEquivalent: "")
+        proItem.state = appState.settings.proactive ? .on : .off
+        menu.addItem(proItem)
+        statusProactiveItem = proItem
+
+        menu.addItem(NSMenuItem.separator())
+        let mStatus = NSMenuItem(title: "Local Qwen: Checking...", action: nil, keyEquivalent: "")
+        mStatus.isEnabled = false
+        menu.addItem(mStatus)
+        statusModelItem = mStatus
+
+        let mToggle = NSMenuItem(title: "Wake Local Server", action: #selector(toggleLocalModelMenu), keyEquivalent: "")
+        menu.addItem(mToggle)
+        statusModelToggleItem = mToggle
+
         menu.addItem(NSMenuItem.separator())
         menu.addItem(withTitle: "Quit Dash", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.menu = menu
         statusItem = item
     }
 
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        statusHideDockItem?.state = appState.settings.hideDockIcon ? .on : .off
+        statusProactiveItem?.state = appState.settings.proactive ? .on : .off
+        if let st = appState.modelStatus {
+            if st.downloading {
+                statusModelItem?.title = "Local Qwen: Downloading \(Int(st.downloadProgress * 100))%"
+                statusModelToggleItem?.title = "Downloading Model..."
+                statusModelToggleItem?.isEnabled = false
+            } else if st.running {
+                statusModelItem?.title = "Local Qwen: Loaded (\(st.rssMb) MB)"
+                statusModelToggleItem?.title = "Unload Local RAM"
+                statusModelToggleItem?.isEnabled = true
+            } else if st.installed {
+                statusModelItem?.title = "Local Qwen: Unloaded"
+                statusModelToggleItem?.title = "Wake Local Server"
+                statusModelToggleItem?.isEnabled = true
+            } else {
+                statusModelItem?.title = "Local Qwen: Not Downloaded"
+                statusModelToggleItem?.title = "Download Local Qwen 3.5"
+                statusModelToggleItem?.isEnabled = true
+            }
+        }
+    }
+
     @objc private func openDashboardMenu() { dashboardController?.showAndFocus() }
+    @objc private func toggleHideDockMenu() {
+        var s = appState.settings
+        s.hideDockIcon.toggle()
+        UserDefaults.standard.set(s.hideDockIcon, forKey: Self.hideDockDefaultsKey)
+        NSApp.setActivationPolicy(s.hideDockIcon ? .accessory : .regular)
+        saveSettingsAsync(s, keyPatch: nil)
+    }
+    @objc private func toggleProactiveMenu() {
+        var s = appState.settings
+        s.proactive.toggle()
+        saveSettingsAsync(s, keyPatch: nil)
+    }
+    @objc private func toggleLocalModelMenu() {
+        if appState.modelStatus?.running == true {
+            appState.onUnloadModel?()
+        } else {
+            appState.onEnsureModel?()
+        }
+    }
     @objc private func toggleQuickAskMenu() {
         appState.showAskField.toggle()
         appState.showBubbleOnKnot = false
@@ -785,6 +908,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         env["DASH_EMBEDDINGS_DIR"] = paths.resourcesDir.appendingPathComponent("memory/embeddings").path
         if let ocr = paths.ocrBin { env["DASH_OCR_BIN"] = ocr.path }
         if let hands = paths.handsBin { env["DASH_HANDS_BIN"] = hands.path }
+        env["DASH_NATIVE_OCR_SOCK"] = screenOCRService.socketPathValue
+        env["DASH_IPC_TOKEN"] = ipcToken
         env["DASH_SELF_PID"] = "\(ProcessInfo.processInfo.processIdentifier)"
         env["PYTHONPATH"] = pyDir.path
         env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -937,7 +1062,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard appState.settings.provider == "local", let st = appState.modelStatus else { return }
         if !st.installed && !st.downloading && !hasAutoTriggeredModelDownload {
             hasAutoTriggeredModelDownload = true
-            Task { try? await coreClient.ensureModel() }
+            Task { @MainActor [weak self] in
+                try? await self?.coreClient.ensureModel()
+                self?.scheduleFastDownloadProgressPoll()
+            }
+        } else if st.downloading && fastDownloadTask == nil {
+            scheduleFastDownloadProgressPoll()
         } else if st.installed && !st.running && !st.downloading && !hasAutoWarmedLocalModel {
             // Pre-warm llama-server in the background on startup so the first local turn avoids 3-6s cold load.
             hasAutoWarmedLocalModel = true
@@ -945,8 +1075,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func scheduleFastDownloadProgressPoll() {
+        fastDownloadTask?.cancel()
+        fastDownloadTask = Task { @MainActor [weak self] in
+            while let self, !self.isShuttingDown, !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                if let st = try? await self.coreClient.fetchModelStatus() {
+                    self.appState.modelStatus = st
+                    if !st.downloading { break }
+                }
+            }
+            self?.fastDownloadTask = nil
+        }
+    }
+
     private func startPollingAndProactive() {
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, !self.isPolling, !self.isShuttingDown else { return }
                 self.isPolling = true
@@ -965,73 +1109,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        proactiveWatcher.start(intervalSec: 36.0) { [weak self] activeApp, winTitle in
+        // Proactive screen-aware voice commentary (~40s default on screen change) with zero concurrent model overhead.
+        proactiveWatcher.start(
+            checkIntervalSec: 12.0,
+            cooldownSec: TimeInterval(appState.settings.proactiveIntervalSec)
+        ) { [weak self] activeApp, winTitle in
             guard let self,
                   self.appState.pythonReady,
                   self.appState.settings.proactive,
                   !self.isTurnBusy,
                   !self.isDictating,
+                  !self.speechManager.isSpeaking,
                   CGPreflightScreenCaptureAccess() else { return nil }
-            let screenText = await self.captureQuickOCRText()
-            guard !screenText.isEmpty else { return nil }
-            return try? await self.coreClient.evaluateProactive(
-                activeApp: activeApp,
-                windowTitle: winTitle,
-                ocrText: screenText
+            if self.appState.settings.provider == "local" && !(self.appState.modelStatus?.installed ?? false) {
+                return nil
+            }
+            let ocrRes = await self.screenOCRService.captureAndOCR(promptIfMissing: false)
+            guard ocrRes.ok, !ocrRes.text.isEmpty else { return nil }
+            let fingerprint = "\(ocrRes.activeApp)::\(ocrRes.windowTitle)::\(ocrRes.text.prefix(400))::\(ocrRes.text.count)"
+            guard fingerprint != self.lastProactiveFingerprint else { return nil }
+            let decision = try? await self.coreClient.evaluateProactive(
+                activeApp: ocrRes.activeApp.isEmpty ? activeApp : ocrRes.activeApp,
+                windowTitle: ocrRes.windowTitle.isEmpty ? winTitle : ocrRes.windowTitle,
+                ocrText: ocrRes.text
             )
+            self.lastProactiveFingerprint = fingerprint
+            return decision
         }
         proactiveWatcher.onProactiveDecision = { [weak self] decision in
-            self?.pillViewModel.showProactiveNudge(decision, duration: 8.0)
-        }
-    }
-
-    private func captureQuickOCRText() async -> String {
-        guard let ocr = paths.ocrBin, FileManager.default.isExecutableFile(atPath: ocr.path) else { return "" }
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("dash_proactive_\(UUID().uuidString).png").path
-        return await withCheckedContinuation { cont in
-            DispatchQueue.global(qos: .utility).async {
-                defer { try? FileManager.default.removeItem(atPath: tmp) }
-                func runWithTimeout(_ proc: Process, timeoutSec: TimeInterval) -> Bool {
-                    let done = DispatchSemaphore(value: 0)
-                    proc.terminationHandler = { _ in done.signal() }
-                    guard (try? proc.run()) != nil else { return false }
-                    if done.wait(timeout: .now() + timeoutSec) == .timedOut {
-                        proc.terminate()
-                        usleep(100_000)
-                        if proc.isRunning { Darwin.kill(proc.processIdentifier, SIGKILL) }
-                        return false
-                    }
-                    return proc.terminationStatus == 0
-                }
-
-                let cap = Process()
-                cap.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-                cap.arguments = ["-x", tmp]
-                cap.standardOutput = FileHandle.nullDevice
-                cap.standardError = FileHandle.nullDevice
-                guard runWithTimeout(cap, timeoutSec: 6.0), FileManager.default.fileExists(atPath: tmp) else {
-                    cont.resume(returning: "")
-                    return
-                }
-
-                let p = Process()
-                p.executableURL = ocr
-                p.arguments = [tmp]
-                let pipe = Pipe()
-                p.standardOutput = pipe
-                p.standardError = FileHandle.nullDevice
-                var outData = Data()
-                let readDone = DispatchSemaphore(value: 0)
-                DispatchQueue.global(qos: .utility).async {
-                    outData = pipe.fileHandleForReading.readDataToEndOfFile()
-                    readDone.signal()
-                }
-                guard runWithTimeout(p, timeoutSec: 8.0) else {
-                    cont.resume(returning: "")
-                    return
-                }
-                _ = readDone.wait(timeout: .now() + 1.0)
-                cont.resume(returning: String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+            guard let self else { return }
+            self.pillViewModel.showProactiveNudge(decision, duration: 7.0)
+            if self.appState.settings.speakReplies && !self.isDictating && !self.isTurnBusy && !self.speechManager.isSpeaking {
+                _ = self.speechManager.speak(decision.message)
             }
         }
     }
@@ -1163,7 +1272,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func scheduleThinkingCueIfNeeded() {
         thinkingCueTask?.cancel()
         thinkingCueTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 600_000_000)
+            try? await Task.sleep(nanoseconds: 350_000_000)
             guard let self,
                   !Task.isCancelled,
                   self.appState.knotState == .thinking,
@@ -1442,6 +1551,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 await self?.refreshAllState()
             }
         }
+        appState.onRequestPermission = { [weak self] kind, settingsUrl in
+            self?.handlePermissionRequest(kind: kind, settingsUrl: settingsUrl)
+        }
+    }
+
+    private func handlePermissionRequest(kind: String, settingsUrl: String) {
+        switch kind {
+        case "screen":
+            if !CGPreflightScreenCaptureAccess() {
+                _ = CGRequestScreenCaptureAccess()
+            }
+            if let u = URL(string: settingsUrl) {
+                NSWorkspace.shared.open(u)
+            }
+        case "accessibility":
+            if !AXIsProcessTrusted() {
+                _ = hotkeyManager.start(promptAccessibility: true)
+            }
+            if let u = URL(string: settingsUrl) {
+                NSWorkspace.shared.open(u)
+            }
+        case "mic":
+            let st = AVCaptureDevice.authorizationStatus(for: .audio)
+            if st == .notDetermined {
+                AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
+                    DispatchQueue.main.async {
+                        self?.refreshPermissionBadges()
+                    }
+                }
+            } else if let u = URL(string: settingsUrl) {
+                NSWorkspace.shared.open(u)
+            }
+        default:
+            if let u = URL(string: settingsUrl) {
+                NSWorkspace.shared.open(u)
+            }
+        }
+        refreshPermissionBadges()
     }
 
     private func saveSettingsAsync(_ next: AppSettings, keyPatch: [String: String]?, onDone: (() -> Void)? = nil) {
@@ -1457,8 +1604,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func applySyncedSettings(_ saved: AppSettings) {
         let wasAlwaysAlive = appState.settings.alwaysAlive
         let wasIslandMode = appState.settings.islandMode
+        let oldVoice = appState.settings.voiceName
         appState.settings = saved
+        UserDefaults.standard.set(saved.hideDockIcon, forKey: Self.hideDockDefaultsKey)
+        NSApp.setActivationPolicy(saved.hideDockIcon ? .accessory : .regular)
+        proactiveWatcher.updateCooldown(TimeInterval(saved.proactiveIntervalSec))
         speechManager.preferredVoiceName = saved.voiceName
+        if oldVoice != saved.voiceName {
+            speechManager.prewarmThinkingPhrasesIfNeeded()
+        }
         pillViewModel.alwaysAliveActive = saved.alwaysAlive
         if wasIslandMode != saved.islandMode {
             knotOverlay?.reposition()

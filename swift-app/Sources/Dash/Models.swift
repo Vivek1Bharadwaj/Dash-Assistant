@@ -92,8 +92,10 @@ struct AppSettings: Codable, Equatable {
     var islandMode: Bool
     var notchMode: Bool
     var hideFromCapture: Bool
+    var hideDockIcon: Bool
     var sounds: Bool
     var proactive: Bool
+    var proactiveIntervalSec: Int
     var diaryEnabled: Bool
     var localContextSize: Int
     var unloadLocalWhenCloud: Bool
@@ -113,7 +115,9 @@ struct AppSettings: Codable, Equatable {
         case islandMode = "island_mode"
         case notchMode = "notch_mode"
         case hideFromCapture = "hide_from_capture"
+        case hideDockIcon = "hide_dock_icon"
         case sounds, proactive
+        case proactiveIntervalSec = "proactive_interval_sec"
         case diaryEnabled = "diary_enabled"
         case localContextSize = "local_context_size"
         case unloadLocalWhenCloud = "unload_local_when_cloud"
@@ -122,6 +126,80 @@ struct AppSettings: Codable, Equatable {
         case googleAccountEmail = "google_account_email"
         case keysSet = "keys_set"
         case models
+    }
+
+    init(
+        profileId: String,
+        profileName: String,
+        provider: String,
+        smart: Bool,
+        alwaysAlive: Bool,
+        speakReplies: Bool,
+        handsEnabled: Bool,
+        islandMode: Bool,
+        notchMode: Bool,
+        hideFromCapture: Bool,
+        hideDockIcon: Bool,
+        sounds: Bool,
+        proactive: Bool,
+        proactiveIntervalSec: Int,
+        diaryEnabled: Bool,
+        localContextSize: Int,
+        unloadLocalWhenCloud: Bool,
+        knotCorner: String,
+        voiceName: String,
+        googleAccountEmail: String,
+        keysSet: [String: Bool],
+        models: [String: ProviderModels]
+    ) {
+        self.profileId = profileId
+        self.profileName = profileName
+        self.provider = provider
+        self.smart = smart
+        self.alwaysAlive = alwaysAlive
+        self.speakReplies = speakReplies
+        self.handsEnabled = handsEnabled
+        self.islandMode = islandMode
+        self.notchMode = notchMode
+        self.hideFromCapture = hideFromCapture
+        self.hideDockIcon = hideDockIcon
+        self.sounds = sounds
+        self.proactive = proactive
+        self.proactiveIntervalSec = proactiveIntervalSec
+        self.diaryEnabled = diaryEnabled
+        self.localContextSize = localContextSize
+        self.unloadLocalWhenCloud = unloadLocalWhenCloud
+        self.knotCorner = knotCorner
+        self.voiceName = voiceName
+        self.googleAccountEmail = googleAccountEmail
+        self.keysSet = keysSet
+        self.models = models
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        profileId = try c.decodeIfPresent(String.self, forKey: .profileId) ?? "default"
+        profileName = try c.decodeIfPresent(String.self, forKey: .profileName) ?? "Default"
+        provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? "local"
+        smart = try c.decodeIfPresent(Bool.self, forKey: .smart) ?? false
+        alwaysAlive = try c.decodeIfPresent(Bool.self, forKey: .alwaysAlive) ?? true
+        speakReplies = try c.decodeIfPresent(Bool.self, forKey: .speakReplies) ?? true
+        handsEnabled = try c.decodeIfPresent(Bool.self, forKey: .handsEnabled) ?? true
+        islandMode = try c.decodeIfPresent(Bool.self, forKey: .islandMode) ?? false
+        notchMode = try c.decodeIfPresent(Bool.self, forKey: .notchMode) ?? true
+        hideFromCapture = try c.decodeIfPresent(Bool.self, forKey: .hideFromCapture) ?? false
+        hideDockIcon = try c.decodeIfPresent(Bool.self, forKey: .hideDockIcon) ?? true
+        sounds = try c.decodeIfPresent(Bool.self, forKey: .sounds) ?? true
+        proactive = try c.decodeIfPresent(Bool.self, forKey: .proactive) ?? true
+        proactiveIntervalSec = try c.decodeIfPresent(Int.self, forKey: .proactiveIntervalSec) ?? 40
+        diaryEnabled = try c.decodeIfPresent(Bool.self, forKey: .diaryEnabled) ?? true
+        localContextSize = try c.decodeIfPresent(Int.self, forKey: .localContextSize) ?? 4096
+        unloadLocalWhenCloud = try c.decodeIfPresent(Bool.self, forKey: .unloadLocalWhenCloud) ?? true
+        knotCorner = try c.decodeIfPresent(String.self, forKey: .knotCorner) ?? "br"
+        voiceName = try c.decodeIfPresent(String.self, forKey: .voiceName) ?? "Tara"
+        googleAccountEmail = try c.decodeIfPresent(String.self, forKey: .googleAccountEmail) ?? ""
+        keysSet = try c.decodeIfPresent([String: Bool].self, forKey: .keysSet) ?? [:]
+        models = try c.decodeIfPresent([String: ProviderModels].self, forKey: .models) ?? [:]
     }
 
     func modelName(for provider: String) -> String {
@@ -150,8 +228,10 @@ struct AppSettings: Codable, Equatable {
         islandMode: false,
         notchMode: true,
         hideFromCapture: false,
+        hideDockIcon: true,
         sounds: true,
         proactive: true,
+        proactiveIntervalSec: 40,
         diaryEnabled: true,
         localContextSize: 4096,
         unloadLocalWhenCloud: true,
@@ -401,6 +481,11 @@ final class DashAppState: ObservableObject {
     @Published var screenRecordingGranted: Bool = false
 
     @Published var selectedTab: DashboardTab = .dashboard
+    @Published var dashboardVisible: Bool = true
+    @Published var knotAutoRoamEnabled: Bool = {
+        let d = UserDefaults.standard
+        return d.object(forKey: "DashKnotAutoRoamEnabled") as? Bool ?? true
+    }()
     @Published var totalMemoryMb: UInt64 = 0
     @Published var logoPath: String = ""
     @Published var rustPort: Int = 18422
@@ -432,4 +517,5 @@ final class DashAppState: ObservableObject {
     var onOpenSettingsWindow: (() -> Void)?
     var onFocusQuickAsk: (() -> Void)?
     var onRefreshAll: (() -> Void)?
+    var onRequestPermission: ((String, String) -> Void)?
 }

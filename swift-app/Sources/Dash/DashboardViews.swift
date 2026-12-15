@@ -118,13 +118,15 @@ struct DashboardRootView: View {
 private struct DashboardKnotView: View {
     let state: KnotVisualState
     @ObservedObject var meter: AudioMeterState
+    var paused: Bool = false
 
     var body: some View {
         KnotEngineView(
             state: state,
             audioLevel: meter.level,
             size: 132,
-            islandMode: false
+            islandMode: false,
+            paused: paused
         )
     }
 }
@@ -138,7 +140,11 @@ private struct HomeTabView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 HStack(spacing: 20) {
-                    DashboardKnotView(state: state.knotState, meter: state.audioMeter)
+                    DashboardKnotView(
+                        state: state.knotState,
+                        meter: state.audioMeter,
+                        paused: !state.dashboardVisible
+                    )
                     .onTapGesture {
                         if state.knotState == .speaking {
                             state.onInterruptSpeech?()
@@ -269,7 +275,9 @@ private struct HomeTabView: View {
             if let st {
                 if st.downloading {
                     ProgressView(value: st.downloadProgress)
-                    Text("Downloading over HTTPS: \(Int(st.downloadProgress * 100))%")
+                    let doneMb = st.downloadedBytes / (1024 * 1024)
+                    let totalMb = max(1, st.totalBytes / (1024 * 1024))
+                    Text("Downloading Qwen 3.5 4B over HTTPS: \(Int(st.downloadProgress * 100))% (\(doneMb) / \(totalMb) MB)")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else {
@@ -283,10 +291,17 @@ private struct HomeTabView: View {
                         .foregroundColor(.red)
                 }
                 HStack {
-                    Button(st.installed ? (st.running ? "Unload RAM" : "Warm Up Local") : "Download Model") {
+                    Button(st.installed ? (st.running ? "Unload RAM" : "Warm Up Local") : (st.downloading ? "Downloading..." : "Download Model")) {
                         if st.running { state.onUnloadModel?() } else { state.onEnsureModel?() }
                     }
                     .buttonStyle(.bordered)
+                    .disabled(st.downloading)
+                    if !st.installed {
+                        Button("Use Cloud API") {
+                            state.selectedTab = .settings
+                        }
+                        .buttonStyle(.bordered)
+                    }
                     Text("App Total: \(state.totalMemoryMb) / 4500 MB")
                         .font(.caption.monospaced())
                         .foregroundColor(state.totalMemoryMb > 4200 ? .red : .secondary)
@@ -804,9 +819,28 @@ private struct SettingsTabView: View {
 
                 // Voice, Hotkeys & Experience
                 GroupBox("Voice, Dictation Pill & Dash Experience") {
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Toggle("Hide Dock Icon (Menu Bar & Background Only)", isOn: $draft.hideDockIcon)
                         Toggle("Always-Alive Microphone (Double-Press Left ⌥)", isOn: $draft.alwaysAlive)
                         Toggle("Speak Replies Aloud", isOn: $draft.speakReplies)
+                        Toggle("Thinking Voice Phrases (\"Wait! Lemme think\" / \"Hmm, I'm working on it\" / Silence)", isOn: $draft.sounds)
+                        Toggle("Talk-First Screen Agent (Proactive Voice Commentary)", isOn: $draft.proactive)
+                        if draft.proactive {
+                            HStack(spacing: 12) {
+                                Text("Proactive Interval: \(draft.proactiveIntervalSec)s")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .frame(width: 155, alignment: .leading)
+                                Slider(
+                                    value: Binding(
+                                        get: { Double(draft.proactiveIntervalSec) },
+                                        set: { draft.proactiveIntervalSec = Int($0.rounded()) }
+                                    ),
+                                    in: 20...180,
+                                    step: 5
+                                )
+                            }
+                        }
                         Toggle("Enable Dash Hands Desktop Control", isOn: $draft.handsEnabled)
                         Toggle("Island / Top-Center Compact Bar Mode", isOn: $draft.islandMode)
                     }
@@ -815,10 +849,17 @@ private struct SettingsTabView: View {
 
                 // macOS Permissions
                 GroupBox("macOS System Permissions") {
-                    HStack(spacing: 12) {
-                        permissionBadge(name: "Microphone", granted: state.micGranted, url: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
-                        permissionBadge(name: "Accessibility", granted: state.accessibilityGranted, url: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-                        permissionBadge(name: "Screen Recording", granted: state.screenRecordingGranted, url: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 12) {
+                            permissionBadge(name: "Microphone", granted: state.micGranted, kind: "mic", url: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
+                            permissionBadge(name: "Accessibility", granted: state.accessibilityGranted, kind: "accessibility", url: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+                            permissionBadge(name: "Screen Recording", granted: state.screenRecordingGranted, kind: "screen", url: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+                        }
+                        if !state.screenRecordingGranted || !state.accessibilityGranted {
+                            Text("After updating Dash.app, toggle Screen Recording or Accessibility OFF and back ON in System Settings if screen reading or shortcuts stay inactive.")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
                     }
                     .padding(8)
                 }
@@ -833,6 +874,10 @@ private struct SettingsTabView: View {
                 draft.keysSet = updated.keysSet
                 draft.alwaysAlive = updated.alwaysAlive
                 draft.islandMode = updated.islandMode
+                draft.hideDockIcon = updated.hideDockIcon
+                draft.sounds = updated.sounds
+                draft.proactive = updated.proactive
+                draft.proactiveIntervalSec = updated.proactiveIntervalSec
             }
         }
     }
@@ -894,13 +939,17 @@ private struct SettingsTabView: View {
         }
     }
 
-    private func permissionBadge(name: String, granted: Bool, url: String) -> some View {
+    private func permissionBadge(name: String, granted: Bool, kind: String, url: String) -> some View {
         HStack {
             Circle().fill(granted ? Color.green : Color.orange).frame(width: 8, height: 8)
             Text(name).font(.subheadline)
             Spacer()
             Button(granted ? "OK" : "Grant") {
-                if let u = URL(string: url) { NSWorkspace.shared.open(u) }
+                if let onReq = state.onRequestPermission {
+                    onReq(kind, url)
+                } else if let u = URL(string: url) {
+                    NSWorkspace.shared.open(u)
+                }
             }
             .buttonStyle(.bordered)
         }

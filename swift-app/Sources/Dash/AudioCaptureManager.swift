@@ -333,14 +333,18 @@ private final class AudioDSPStorage: @unchecked Sendable {
                     for s in frame { sumSq += s * s }
                     let frameRms = sqrt(sumSq / Float(frame.count))
 
-                    let vadProb: Float? = if let vad = liveVad { try? vad.process(frame) } else { nil }
                     let softRmsGate = max(0.0022, min(0.008, assistantNoiseFloor * 1.4))
                     let loudRmsGate = max(0.018, assistantNoiseFloor * 2.8)
+                    // Skip CoreML SileroVAD during quiet silence when not speaking; pre-roll still keeps the last 0.6s for word onsets.
+                    let shouldRunVad = duringTTS || assistantSpeechStarted || frameRms >= softRmsGate * 0.72
+                    let vadProb: Float? = if shouldRunVad, let vad = liveVad { try? vad.process(frame) } else { nil }
                     let frameHasSpeech: Bool
                     if let vadProb {
                         frameHasSpeech = (vadProb >= probThreshold && frameRms >= softRmsGate) || frameRms >= loudRmsGate
-                    } else {
+                    } else if shouldRunVad {
                         frameHasSpeech = frameRms >= max(0.009, assistantNoiseFloor * 2.2)
+                    } else {
+                        frameHasSpeech = false
                     }
 
                     if duringTTS {

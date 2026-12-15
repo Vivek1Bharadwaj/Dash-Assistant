@@ -45,8 +45,10 @@ struct SettingsPatch {
     island_mode: Option<bool>,
     notch_mode: Option<bool>,
     hide_from_capture: Option<bool>,
+    hide_dock_icon: Option<bool>,
     sounds: Option<bool>,
     proactive: Option<bool>,
+    proactive_interval_sec: Option<u32>,
     diary_enabled: Option<bool>,
     local_context_size: Option<u32>,
     unload_local_when_cloud: Option<bool>,
@@ -230,8 +232,10 @@ async fn patch_settings(
     if let Some(v) = patch.island_mode { s.island_mode = v; }
     if let Some(v) = patch.notch_mode { s.notch_mode = v; }
     if let Some(v) = patch.hide_from_capture { s.hide_from_capture = v; }
+    if let Some(v) = patch.hide_dock_icon { s.hide_dock_icon = v; }
     if let Some(v) = patch.sounds { s.sounds = v; }
     if let Some(v) = patch.proactive { s.proactive = v; }
+    if let Some(v) = patch.proactive_interval_sec { s.proactive_interval_sec = v.clamp(20, 180); }
     if let Some(v) = patch.diary_enabled { s.diary_enabled = v; }
     if let Some(v) = patch.local_context_size { s.local_context_size = v.clamp(2048, 8192); }
     if let Some(v) = patch.unload_local_when_cloud { s.unload_local_when_cloud = v; }

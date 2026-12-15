@@ -181,21 +181,28 @@ struct KnotOverlayView: View {
             }
 
             HStack(spacing: 6) {
-                Button(action: { state.onToggleAlwaysAlive?() }) {
-                    Image(systemName: state.settings.alwaysAlive ? "waveform.circle.fill" : "mic.slash.circle")
+                Button(action: { toggleAutoRoam() }) {
+                    Image(systemName: state.knotAutoRoamEnabled ? "stop.circle.fill" : "play.circle.fill")
                         .font(.system(size: 15))
-                        .foregroundColor(state.settings.alwaysAlive ? .green : .secondary)
+                        .foregroundColor(state.knotAutoRoamEnabled ? .orange : .white.opacity(0.75))
                 }
                 .buttonStyle(.plain)
-                .help("Always-Alive Mic (Double-Press Left ⌥)")
+                .help(state.knotAutoRoamEnabled ? "Stop Knot Auto-Dragging" : "Resume Knot Auto-Dragging")
 
-                Button(action: { toggleAskField() }) {
-                    Image(systemName: "bubble.and.pencil")
+                let isModelRunning = state.modelStatus?.running ?? false
+                Button(action: {
+                    if isModelRunning {
+                        state.onUnloadModel?()
+                    } else {
+                        state.onEnsureModel?()
+                    }
+                }) {
+                    Image(systemName: isModelRunning ? "memorychip.fill" : "bolt.circle")
                         .font(.system(size: 14))
-                        .foregroundColor(.white.opacity(0.9))
+                        .foregroundColor(isModelRunning ? Color(red: 0.45, green: 0.87, blue: 0.66) : .white.opacity(0.85))
                 }
                 .buttonStyle(.plain)
-                .help("Ask Dash")
+                .help(isModelRunning ? "Unload Model RAM" : "Wake Up Local Server")
 
                 Button(action: { state.onOpenSettingsWindow?() }) {
                     Image(systemName: "macwindow")
@@ -243,6 +250,12 @@ struct KnotOverlayView: View {
             state.onInterruptSpeech?()
         }
         // Only the explicit Chat button opens the Quick Ask box; tapping or dragging the Knot never auto-opens chat.
+    }
+
+    private func toggleAutoRoam() {
+        let next = !state.knotAutoRoamEnabled
+        state.knotAutoRoamEnabled = next
+        UserDefaults.standard.set(next, forKey: KnotOverlayWindow.autoRoamEnabledKey)
     }
 
     private func toggleAskField() {
@@ -434,6 +447,7 @@ struct KnotOverlayView: View {
 
 @MainActor
 final class KnotOverlayWindow: NSPanel {
+    static let autoRoamEnabledKey = "DashKnotAutoRoamEnabled"
     private static let savedCenterXKey = "DashKnotCustomCenterX"
     private static let savedCenterYKey = "DashKnotCustomCenterY"
     private static let hasSavedCenterKey = "DashKnotHasCustomCenter"
@@ -444,6 +458,10 @@ final class KnotOverlayWindow: NSPanel {
     private var customKnotCenter: NSPoint?
     private var dragStartMouse: NSPoint?
     private var dragStartCenter: NSPoint?
+    private var isUserDragging = false
+    private var lastManualDragEndedAt: TimeInterval = -.infinity
+    private var roamScheduleTimer: Timer?
+    private var roamAnimTimer: Timer?
 
     override var canBecomeKey: Bool { state.showAskField }
     override var canBecomeMain: Bool { false }
@@ -486,9 +504,17 @@ final class KnotOverlayWindow: NSPanel {
             }
             .store(in: &cancellables)
         reposition()
+        if state.knotAutoRoamEnabled && !state.settings.islandMode {
+            scheduleNextRoam(after: 3.2)
+        }
     }
 
     func beginKnotDrag(startMouse: NSPoint) {
+        isUserDragging = true
+        roamAnimTimer?.invalidate()
+        roamAnimTimer = nil
+        roamScheduleTimer?.invalidate()
+        roamScheduleTimer = nil
         dragStartMouse = startMouse
         dragStartCenter = customKnotCenter ?? currentKnotCenterFromFrame()
     }
@@ -504,11 +530,143 @@ final class KnotOverlayWindow: NSPanel {
     }
 
     func endKnotDrag(didDrag: Bool) {
+        isUserDragging = false
         dragStartMouse = nil
         dragStartCenter = nil
         if didDrag, let center = customKnotCenter {
+            lastManualDragEndedAt = ProcessInfo.processInfo.systemUptime
             saveKnotCenter(center)
         }
+        if state.knotAutoRoamEnabled && !state.settings.islandMode {
+            scheduleNextRoam(after: didDrag ? 7.5 : 3.5)
+        }
+    }
+
+    func stopAutoRoam() {
+        roamAnimTimer?.invalidate()
+        roamAnimTimer = nil
+        roamScheduleTimer?.invalidate()
+        roamScheduleTimer = nil
+    }
+
+    private func scheduleNextRoam(after delay: TimeInterval) {
+        roamScheduleTimer?.invalidate()
+        roamScheduleTimer = nil
+        guard state.knotAutoRoamEnabled, !state.settings.islandMode else { return }
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.performRoamHopIfEligible()
+            }
+        }
+        timer.tolerance = min(0.4, delay * 0.15)
+        RunLoop.main.add(timer, forMode: .common)
+        roamScheduleTimer = timer
+    }
+
+    private func performRoamHopIfEligible() {
+        roamScheduleTimer = nil
+        guard state.knotAutoRoamEnabled, !state.settings.islandMode else { return }
+        if isUserDragging || hasExpandedCards || state.knotState == .listening || state.knotState == .speaking {
+            scheduleNextRoam(after: 2.0)
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let sinceManualDrag = now - lastManualDragEndedAt
+        if sinceManualDrag < 7.0 {
+            scheduleNextRoam(after: max(1.0, 7.0 - sinceManualDrag))
+            return
+        }
+        if NSMouseInRect(NSEvent.mouseLocation, frame.insetBy(dx: -18, dy: -18), false) {
+            scheduleNextRoam(after: 1.5)
+            return
+        }
+
+        let currentCenter = customKnotCenter ?? currentKnotCenterFromFrame()
+        guard let screen = screenForPoint(currentCenter) ?? NSScreen.main ?? NSScreen.screens.first else {
+            scheduleNextRoam(after: 4.0)
+            return
+        }
+        let target = Self.pickNextRoamTarget(from: currentCenter, visibleFrame: screen.visibleFrame)
+        startFastRoamGlide(from: currentCenter, to: target)
+    }
+
+    static func pickNextRoamTarget(from current: NSPoint, visibleFrame vf: NSRect) -> NSPoint {
+        let mx = min(90.0, max(58.0, vf.width * 0.08))
+        let my = min(90.0, max(58.0, vf.height * 0.10))
+        let minX = vf.minX + mx
+        let maxX = max(minX, vf.maxX - mx)
+        let minY = vf.minY + my
+        let maxY = max(minY, vf.maxY - my)
+
+        let anchors: [NSPoint] = [
+            NSPoint(x: minX, y: maxY),
+            NSPoint(x: maxX, y: maxY),
+            NSPoint(x: minX, y: minY),
+            NSPoint(x: maxX, y: minY),
+            NSPoint(x: minX, y: minY + (maxY - minY) * 0.58),
+            NSPoint(x: maxX, y: minY + (maxY - minY) * 0.58),
+            NSPoint(x: minX + (maxX - minX) * 0.28, y: maxY),
+            NSPoint(x: minX + (maxX - minX) * 0.72, y: maxY),
+        ]
+
+        let minHopDist = max(220.0, hypot(vf.width, vf.height) * 0.42)
+        let distant = anchors.filter { hypot($0.x - current.x, $0.y - current.y) >= minHopDist }
+        let basePool = distant.isEmpty ? anchors : distant
+        let chosen = basePool.randomElement() ?? anchors.max(by: {
+            hypot($0.x - current.x, $0.y - current.y) < hypot($1.x - current.x, $1.y - current.y)
+        })!
+
+        var tx = chosen.x + CGFloat.random(in: -20...20)
+        var ty = chosen.y + CGFloat.random(in: -20...20)
+        tx = min(maxX, max(minX, tx))
+        ty = min(maxY, max(minY, ty))
+
+        // Keep clear of the bottom-center dictation pill area.
+        if abs(tx - vf.midX) < 145 && ty < vf.minY + 115 {
+            tx = tx < vf.midX ? minX : maxX
+        }
+        return NSPoint(x: round(tx), y: round(ty))
+    }
+
+    private func startFastRoamGlide(from start: NSPoint, to target: NSPoint, duration: TimeInterval = 0.24) {
+        roamAnimTimer?.invalidate()
+        roamAnimTimer = nil
+        let startTime = ProcessInfo.processInfo.systemUptime
+        let animTimer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] timer in
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    timer.invalidate()
+                    return
+                }
+                guard self.state.knotAutoRoamEnabled,
+                      !self.isUserDragging,
+                      !self.state.settings.islandMode,
+                      !self.hasExpandedCards else {
+                    timer.invalidate()
+                    self.roamAnimTimer = nil
+                    return
+                }
+                let elapsed = ProcessInfo.processInfo.systemUptime - startTime
+                let rawT = min(1.0, max(0.0, elapsed / duration))
+                let eased = rawT < 0.5 ? 4.0 * rawT * rawT * rawT : 1.0 - pow(-2.0 * rawT + 2.0, 3.0) / 2.0
+                let next = NSPoint(
+                    x: start.x + (target.x - start.x) * eased,
+                    y: start.y + (target.y - start.y) * eased
+                )
+                self.customKnotCenter = self.clampKnotCenterToScreens(next)
+                self.reposition()
+                if rawT >= 1.0 {
+                    timer.invalidate()
+                    self.roamAnimTimer = nil
+                    if let landed = self.customKnotCenter {
+                        self.saveKnotCenter(landed)
+                    }
+                    self.scheduleNextRoam(after: Double.random(in: 3.6...6.4))
+                }
+            }
+        }
+        RunLoop.main.add(animTimer, forMode: .common)
+        roamAnimTimer = animTimer
     }
 
     private func loadSavedKnotCenter() {
@@ -549,6 +707,21 @@ final class KnotOverlayWindow: NSPanel {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _, _, _, _ in
                 self?.reposition()
+            }
+            .store(in: &cancellables)
+
+        state.$knotAutoRoamEnabled
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] enabled in
+                guard let self else { return }
+                UserDefaults.standard.set(enabled, forKey: Self.autoRoamEnabledKey)
+                if enabled {
+                    self.lastManualDragEndedAt = -.infinity
+                    self.scheduleNextRoam(after: 0.25)
+                } else {
+                    self.stopAutoRoam()
+                }
             }
             .store(in: &cancellables)
     }
@@ -651,6 +824,9 @@ final class KnotOverlayWindow: NSPanel {
     func showOverlay() {
         reposition()
         orderFrontRegardless()
+        if state.knotAutoRoamEnabled && !state.settings.islandMode && roamScheduleTimer == nil && roamAnimTimer == nil {
+            scheduleNextRoam(after: 2.0)
+        }
     }
 }
 
@@ -770,6 +946,11 @@ private final class KnotDragHandleNSView: NSView {
 
         menu.addItem(.separator())
 
+        let roamTitle = (state?.knotAutoRoamEnabled == true) ? "Stop Auto-Dragging Knot" : "Start Auto-Dragging Knot"
+        let roamItem = NSMenuItem(title: roamTitle, action: #selector(menuToggleAutoRoam), keyEquivalent: "")
+        roamItem.target = self
+        menu.addItem(roamItem)
+
         let resetItem = NSMenuItem(title: "Reset Knot Position", action: #selector(menuResetPosition), keyEquivalent: "")
         resetItem.target = self
         menu.addItem(resetItem)
@@ -790,6 +971,11 @@ private final class KnotDragHandleNSView: NSView {
     @objc private func menuAsk() { onOpenAsk?() }
     @objc private func menuDashboard() { state?.onOpenSettingsWindow?() }
     @objc private func menuTour() { state?.showTour.toggle() }
+    @objc private func menuToggleAutoRoam() {
+        guard let st = state else { return }
+        st.knotAutoRoamEnabled.toggle()
+        UserDefaults.standard.set(st.knotAutoRoamEnabled, forKey: KnotOverlayWindow.autoRoamEnabledKey)
+    }
     @objc private func menuResetPosition() { placement?.onResetPosition?() }
     @objc private func menuToggleIsland() {
         guard var next = state?.settings else { return }

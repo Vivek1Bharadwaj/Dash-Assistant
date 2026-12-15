@@ -12,14 +12,26 @@ struct KnotEngineView: View {
     let audioLevel: Float
     var size: CGFloat = 156
     var islandMode: Bool = false
+    var paused: Bool = false
 
     @State private var isHovering = false
 
-    private let samples = 140
+    private let samples = 64
     private let baseInk = Color(red: 13 / 255, green: 15 / 255, blue: 25 / 255)
 
+    private var frameInterval: TimeInterval {
+        switch state {
+        case .idle:
+            return 1.0 / 18.0
+        case .error:
+            return 1.0 / 24.0
+        case .listening, .thinking, .speaking, .done:
+            return 1.0 / 36.0
+        }
+    }
+
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
+        TimelineView(.animation(minimumInterval: frameInterval, paused: paused)) { timeline in
             let now = timeline.date.timeIntervalSinceReferenceDate
             Canvas { context, canvasSize in
                 let center = CGPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)

@@ -311,3 +311,185 @@ def test_open_app_resolves_system_information_and_type_text_tool(tmp_path, monke
         r2 = client.post("/turn", headers={"X-IPC-Token": "tok"}, json={"text": "Hi again", "active_app": "Notes"})
         assert r1.status_code == 200 and r2.status_code == 200
         assert core.seen_system_prompts[0] == core.seen_system_prompts[1]
+
+
+def test_clean_spoken_reply_strips_tool_json_and_native_ocr_permission(tmp_path, monkeypatch):
+    from main import clean_spoken_reply, strip_think
+    from tools import screen_ocr
+
+    leaked_xml = "Hold on. <tool_call><function=read_screen_ocr></function></tool_call>"
+    assert clean_spoken_reply(leaked_xml) == "Hold on."
+    leaked_broken = "Checking <toolcall <function=readscreenocr </function </toolcall"
+    assert clean_spoken_reply(leaked_broken) == "Checking"
+    leaked_json = '{"name": "read_screen_ocr", "arguments": {}}'
+    assert clean_spoken_reply(leaked_json) == ""
+    assert strip_think('Answer: {"tool_call": {"name": "read_screen_ocr"}}') == "Answer:"
+
+    monkeypatch.setattr(
+        screen_ocr,
+        "_query_native_ocr_socket",
+        lambda region="full": {
+            "ok": False,
+            "permission_denied": True,
+            "active_app": "Activity Monitor",
+            "window_title": "Memory",
+            "text": "",
+            "error": "Screen Recording permission is not active for this Dash build.",
+        },
+    )
+
+    class ScreenLoopCore(FakeCoreClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        async def chat_completion(self, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                return {
+                    "model": "local",
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": '<tool_call><function=read_screen_ocr></function></tool_call>',
+                            "tool_calls": [],
+                        }
+                    }],
+                }
+            return await super().chat_completion(**kwargs)
+
+    core = ScreenLoopCore()
+    rt = BackendRuntime(rules=load_rules(), rag=RagMemoryStore(tmp_path / "rag.db"), core=core, ipc_token="tok")
+    with TestClient(create_app(rt)) as client:
+        res = client.post("/turn", headers={"X-IPC-Token": "tok"}, json={"text": "Read my screen", "spoken_output": True})
+        assert res.status_code == 200
+        body = res.json()
+        assert body["tool_events"][0]["tool"] == "read_screen_ocr"
+        assert "Screen Recording permission is not active" in body["reply"]
+        assert "tool_call" not in body["reply"] and "function=" not in body["reply"]
+        assert core.calls == 1  # Stops retrying immediately on permission_denied!
+
+
+def test_native_ocr_unix_socket_ipc_roundtrip(monkeypatch):
+    import json
+    import socket
+    import tempfile
+    import threading
+    from pathlib import Path
+    from tools import screen_ocr
+
+    with tempfile.TemporaryDirectory(prefix="dashsock_") as short_tmp:
+        sock_path = Path(short_tmp) / "ocr.sock"
+        sock_path.write_text("", encoding="utf-8")
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        use_socketpair = False
+        try:
+            real_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock_path.unlink(missing_ok=True)
+            real_srv.bind(str(sock_path))
+            real_srv.listen(1)
+            try:
+                probe.connect(str(sock_path))
+                use_socketpair = False
+            except PermissionError:
+                use_socketpair = True
+            finally:
+                probe.close()
+                real_srv.close()
+        except Exception:
+            use_socketpair = True
+
+        if use_socketpair:
+            sock_path.unlink(missing_ok=True)
+            sock_path.write_text("", encoding="utf-8")
+            client_sock, server_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+
+            def _serve_pair():
+                with server_sock:
+                    req = json.loads(server_sock.recv(4096).decode("utf-8").strip())
+                    assert req["token"] == "test-ipc"
+                    resp = {
+                        "ok": True,
+                        "permission_denied": False,
+                        "active_app": "Activity Monitor",
+                        "window_title": "Memory",
+                        "text": "Dash 240 MB\nllama-server 2800 MB",
+                        "error": "",
+                    }
+                    server_sock.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+
+            class PairWrapper:
+                def __init__(self, wrapped):
+                    self._s = wrapped
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    self._s.close()
+
+                def settimeout(self, t):
+                    self._s.settimeout(t)
+
+                def connect(self, _path):
+                    return None
+
+                def sendall(self, data):
+                    self._s.sendall(data)
+
+                def recv(self, n):
+                    return self._s.recv(n)
+
+            orig_socket = socket.socket
+
+            def _selective_socket(*args, **kwargs):
+                if len(args) == 2 and args[0] == socket.AF_UNIX and args[1] == socket.SOCK_STREAM and not kwargs:
+                    return PairWrapper(client_sock)
+                return orig_socket(*args, **kwargs)
+
+            monkeypatch.setattr(screen_ocr.socket, "socket", _selective_socket)
+            t = threading.Thread(target=_serve_pair, daemon=True)
+            t.start()
+            try:
+                monkeypatch.setenv("DASH_NATIVE_OCR_SOCK", str(sock_path))
+                monkeypatch.setenv("DASH_IPC_TOKEN", "test-ipc")
+                out = asyncio.run(screen_ocr.read_screen_ocr())
+                assert out["ok"] is True
+                assert out["active_app"] == "Activity Monitor"
+                assert "llama-server 2800 MB" in out["text"]
+            finally:
+                t.join(timeout=2)
+            return
+
+        sock_path.unlink(missing_ok=True)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        srv.listen(1)
+
+        def _serve():
+            conn, _ = srv.accept()
+            with conn:
+                req = json.loads(conn.recv(4096).decode("utf-8").strip())
+                assert req["token"] == "test-ipc"
+                resp = {
+                    "ok": True,
+                    "permission_denied": False,
+                    "active_app": "Activity Monitor",
+                    "window_title": "Memory",
+                    "text": "Dash 240 MB\nllama-server 2800 MB",
+                    "error": "",
+                }
+                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+
+        t = threading.Thread(target=_serve, daemon=True)
+        t.start()
+        try:
+            monkeypatch.setenv("DASH_NATIVE_OCR_SOCK", str(sock_path))
+            monkeypatch.setenv("DASH_IPC_TOKEN", "test-ipc")
+            out = asyncio.run(screen_ocr.read_screen_ocr())
+            assert out["ok"] is True
+            assert out["active_app"] == "Activity Monitor"
+            assert "llama-server 2800 MB" in out["text"]
+        finally:
+            srv.close()
+            t.join(timeout=2)

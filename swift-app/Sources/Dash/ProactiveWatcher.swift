@@ -4,6 +4,7 @@ import Foundation
 @MainActor
 final class ProactiveWatcher {
     private var timer: Timer?
+    private var cooldownSec: TimeInterval = 40.0
     private var lastTriggerAt: Date = .distantPast
     private var recentMessages: [String: Date] = [:]
     private var isEvaluating = false
@@ -24,15 +25,22 @@ final class ProactiveWatcher {
     var onProactiveDecision: ((ProactiveDecision) -> Void)?
 
     func start(
-        intervalSec: TimeInterval = 22.0,
+        checkIntervalSec: TimeInterval = 12.0,
+        cooldownSec: TimeInterval = 40.0,
         evaluateHandler: @escaping (_ activeApp: String, _ windowTitle: String) async -> ProactiveDecision?
     ) {
         stop()
-        timer = Timer.scheduledTimer(withTimeInterval: intervalSec, repeats: true) { [weak self] _ in
+        self.cooldownSec = max(20.0, cooldownSec)
+        self.lastTriggerAt = Date().addingTimeInterval(-max(0.0, self.cooldownSec - 15.0))
+        timer = Timer.scheduledTimer(withTimeInterval: checkIntervalSec, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 await self?.tick(evaluateHandler: evaluateHandler)
             }
         }
+    }
+
+    func updateCooldown(_ seconds: TimeInterval) {
+        cooldownSec = max(20.0, seconds)
     }
 
     func stop() {
@@ -42,7 +50,7 @@ final class ProactiveWatcher {
 
     private func tick(evaluateHandler: @escaping (_ activeApp: String, _ windowTitle: String) async -> ProactiveDecision?) async {
         guard !isEvaluating else { return }
-        guard Date().timeIntervalSince(lastTriggerAt) >= 240.0 else { return }
+        guard Date().timeIntervalSince(lastTriggerAt) >= cooldownSec else { return }
         guard let front = NSWorkspace.shared.frontmostApplication else { return }
         let bundle = front.bundleIdentifier ?? ""
         if excludedBundles.contains(bundle) { return }
@@ -53,14 +61,16 @@ final class ProactiveWatcher {
         defer { isEvaluating = false }
 
         guard let decision = await evaluateHandler(appName, "") else { return }
-        guard decision.shouldSpeak, decision.confidence >= 0.80, !decision.message.isEmpty else { return }
+        guard decision.shouldSpeak, decision.confidence >= 0.55, !decision.message.isEmpty else { return }
 
+        let now = Date()
+        recentMessages = recentMessages.filter { now.timeIntervalSince($0.value) < 1800.0 }
         let key = decision.message.lowercased()
-        if let prev = recentMessages[key], Date().timeIntervalSince(prev) < 1200.0 {
+        if let prev = recentMessages[key], now.timeIntervalSince(prev) < 900.0 {
             return
         }
-        recentMessages[key] = Date()
-        lastTriggerAt = Date()
+        recentMessages[key] = now
+        lastTriggerAt = now
         onProactiveDecision?(decision)
     }
 }
