@@ -161,7 +161,7 @@ struct AppSettings: Codable, Equatable {
         keysSet: ["gemini": false, "openai": false, "anthropic": false, "nvidia": false],
         models: [
             "local": ProviderModels(fast: "Qwen3.5-4B-Q4_K_M", smart: "Qwen3.5-4B-Q4_K_M"),
-            "gemini": ProviderModels(fast: "gemini-2.5-flash", smart: "gemini-2.5-pro"),
+            "gemini": ProviderModels(fast: "gemini-3.5-flash", smart: "gemini-3.1-pro"),
             "openai": ProviderModels(fast: "gpt-4o-mini", smart: "gpt-4o"),
             "anthropic": ProviderModels(fast: "claude-haiku-4-5", smart: "claude-sonnet-4-5"),
             "nvidia": ProviderModels(fast: "nvidia/nemotron-3.5-super-vl-120b-a12b", smart: "nvidia/nemotron-3.5-super-vl-120b-a12b"),
@@ -182,6 +182,7 @@ struct ModelStatus: Codable, Equatable {
     var lastError: String?
     var llamaRssMb: Double
     var coreRssMb: Double
+    var llamaPid: UInt32? = nil
 
     enum CodingKeys: String, CodingKey {
         case modelName = "model_name"
@@ -195,6 +196,7 @@ struct ModelStatus: Codable, Equatable {
         case lastError = "last_error"
         case llamaRssMb = "llama_rss_mb"
         case coreRssMb = "core_rss_mb"
+        case llamaPid = "llama_pid"
     }
 
     var downloadProgress: Double {
@@ -381,6 +383,7 @@ final class DashAppState: ObservableObject {
 
     @Published var knotState: KnotVisualState = .idle
     @Published var bubbleText: String = ""
+    @Published var showBubbleOnKnot: Bool = false
     @Published var promptDraft: String = ""
     let audioMeter = AudioMeterState()
     @Published var showAskField: Bool = false

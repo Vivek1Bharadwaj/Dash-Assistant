@@ -72,8 +72,8 @@ impl Default for ProfileSettings {
         models.insert(
             "gemini".into(),
             ProviderModels {
-                fast: "gemini-2.5-flash".into(),
-                smart: "gemini-2.5-pro".into(),
+                fast: "gemini-3.5-flash".into(),
+                smart: "gemini-3.1-pro".into(),
             },
         );
         models.insert(

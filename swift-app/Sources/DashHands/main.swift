@@ -300,20 +300,23 @@ func paste(_ text: String) -> Bool {
   }
   pb.clearContents()
   if !pb.setString(text, forType: .string) { return false }
+  let pasteTag = pb.changeCount
   sleepMs(30)
   key(0x09, down: true, flags: .maskCommand)
   sleepMs(8)
   key(0x09, down: false, flags: .maskCommand)
   // The app reads the clipboard a moment after the key (a browser later than an editor).
   pump(450)
-  pb.clearContents()
-  var items: [NSPasteboardItem] = []
-  for parts in saved {
-    let it = NSPasteboardItem()
-    for (t, d) in parts { _ = it.setData(d, forType: t) }
-    items.append(it)
+  if pb.changeCount == pasteTag {
+    pb.clearContents()
+    var items: [NSPasteboardItem] = []
+    for parts in saved {
+      let it = NSPasteboardItem()
+      for (t, d) in parts { _ = it.setData(d, forType: t) }
+      items.append(it)
+    }
+    if !items.isEmpty { _ = pb.writeObjects(items) }
   }
-  if !items.isEmpty { _ = pb.writeObjects(items) }
   return true
 }
 
@@ -454,7 +457,15 @@ func opPress(_ req: [String: Any]) -> [String: Any] {
 }
 func opText(_ req: [String: Any]) -> [String: Any] {
   guard trusted() else { return notTrusted() }
-  if let who = personActive() { return ["ok": false, "stopped": "person", "error": "you were using the \(who), so I did not type"] }
+  var held = personActive()
+  if held != nil {
+    for _ in 0..<5 {
+      pump(45)
+      held = personActive()
+      if held == nil { break }
+    }
+  }
+  if let who = held { return ["ok": false, "stopped": "person", "error": "you were using the \(who), so I did not type"] }
   let t = ensureTarget(req)
   if !t.ok { return t.out }
   if secureInputOn() || isSecure(focusedElement()) { return ["ok": false, "refused": "password", "secureInput": secureInputOn()] }
@@ -467,9 +478,8 @@ func opText(_ req: [String: Any]) -> [String: Any] {
   var how = "type"
   var typed = 0
   var stopped: String? = nil
-  // Several lines, or more than LONG_TEXT characters, go in as one paste: typed one by one a long
-  // text takes seconds, the caller stops waiting, and the agent may type it again on top (review 2026-12-02).
-  if total > 0 && (text.contains("\n") || total > LONG_TEXT) {
+  // Several lines, explicit paste mode, or long text go in via Cmd+V so Chromium/Electron inputs receive exact punctuation cleanly.
+  if total > 0 && (bool(req["paste"]) || text.contains("\n") || total > LONG_TEXT) {
     how = paste(text) ? "paste" : "none"
     typed = how == "paste" ? total : 0
   } else {

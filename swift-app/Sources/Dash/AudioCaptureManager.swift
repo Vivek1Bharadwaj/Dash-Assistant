@@ -29,6 +29,9 @@ private actor WhisperWorker {
     private var whisperKit: WhisperKit?
     private var busy = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var activeUseGen: UInt64 = 0
+    private var lastUsedUptime: TimeInterval = 0
+    private var hasLoadedOnce = false
 
     private let modelCacheRoot: URL = {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -55,20 +58,52 @@ private actor WhisperWorker {
         return try await body()
     }
 
+    func markActivity() -> UInt64 {
+        activeUseGen &+= 1
+        lastUsedUptime = ProcessInfo.processInfo.systemUptime
+        return activeUseGen
+    }
+
     func ensureLoaded() async throws -> WhisperKit {
-        try await withExclusiveAccess {
+        _ = markActivity()
+        return try await withExclusiveAccess {
             try await ensureLoadedUnlocked()
         }
     }
 
     func transcribe(audioArray: [Float], options: DecodingOptions) async throws -> [TranscriptionResult] {
-        try await withExclusiveAccess {
+        _ = markActivity()
+        return try await withExclusiveAccess {
             let kit = try await ensureLoadedUnlocked()
-            return try await kit.transcribe(audioArray: audioArray, decodeOptions: options)
+            let results = try await kit.transcribe(audioArray: audioArray, decodeOptions: options)
+            lastUsedUptime = ProcessInfo.processInfo.systemUptime
+            return results
+        }
+    }
+
+    func unloadIfUnused(expectedGen: UInt64) async {
+        guard !busy, expectedGen == activeUseGen, whisperKit != nil else { return }
+        await withExclusiveAccess {
+            guard expectedGen == activeUseGen else { return }
+            await whisperKit?.unloadModels()
+            whisperKit = nil
+        }
+    }
+
+    func unloadIfIdle(minIdleSec: TimeInterval) async {
+        guard !busy, whisperKit != nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastUsedUptime >= minIdleSec else { return }
+        let snapGen = activeUseGen
+        await withExclusiveAccess {
+            guard snapGen == activeUseGen else { return }
+            await whisperKit?.unloadModels()
+            whisperKit = nil
         }
     }
 
     func unload() async {
+        _ = markActivity()
         await withExclusiveAccess {
             await whisperKit?.unloadModels()
             whisperKit = nil
@@ -79,11 +114,11 @@ private actor WhisperWorker {
         if let kit = whisperKit, kit.modelState == .loaded {
             return kit
         }
-        // Run encoder and decoder on Metal GPU (.cpuAndGPU) instead of Neural Engine to avoid ANECompilerService freezes/spikes.
+        // Keep Mel/TextDecoder/Prefill on CPU and AudioEncoder on Metal GPU: avoids duplicate decoder Metal buffers (~500-800 MB saved) and ANECompilerService spikes.
         let compute = ModelComputeOptions(
-            melCompute: .cpuAndGPU,
+            melCompute: .cpuOnly,
             audioEncoderCompute: .cpuAndGPU,
-            textDecoderCompute: .cpuAndGPU,
+            textDecoderCompute: .cpuOnly,
             prefillCompute: .cpuOnly
         )
         let modelName = "openai_whisper-large-v3-v20240930_turbo_632MB"
@@ -99,6 +134,7 @@ private actor WhisperWorker {
             || fm.fileExists(atPath: cachedModelDir.appendingPathComponent("tokenizer.json").path)
         let hasLocalModel = hasEncoder && hasDecoder && hasMel && hasTokenizer
 
+        let shouldPrewarmPeakSafe = !hasLoadedOnce
         let config = WhisperKitConfig(
             model: modelName,
             downloadBase: modelCacheRoot,
@@ -107,13 +143,14 @@ private actor WhisperWorker {
             computeOptions: compute,
             verbose: false,
             logLevel: .error,
-            prewarm: false,
+            prewarm: shouldPrewarmPeakSafe,
             load: true,
             download: !hasLocalModel
         )
         do {
             let kit = try await WhisperKit(config)
             whisperKit = kit
+            hasLoadedOnce = true
             return kit
         } catch {
             whisperKit = nil
@@ -466,6 +503,13 @@ final class AudioCaptureManager {
     func ensureModelLoaded() async throws {
         idleUnloadTask?.cancel()
         _ = try await whisperWorker.ensureLoaded()
+        scheduleIdleUnload()
+    }
+
+    func unloadWhisperIfIdle(minIdleSec: TimeInterval = 20.0) async {
+        let activeRole = dsp.bufferLock.withLock { dsp.role }
+        guard activeRole != .activeDictation, assistantTranscribeTask == nil else { return }
+        await whisperWorker.unloadIfIdle(minIdleSec: minIdleSec)
     }
 
     // MARK: - Right-Option Dictation Mode
@@ -538,8 +582,8 @@ final class AudioCaptureManager {
             }
         } else {
             stopEngine()
-            scheduleIdleUnload()
         }
+        scheduleIdleUnload()
 
         guard samples.count >= SileroVAD.chunkSize * 5 else {
             return nil
@@ -590,9 +634,12 @@ final class AudioCaptureManager {
             }
             return (dsp.alwaysAlivePaused, dsp.role)
         }
-        let worker = whisperWorker
-        Task.detached(priority: .utility) {
-            _ = try? await worker.ensureLoaded()
+        // Keep only lightweight SileroVAD (~35 MB) resident during silence; WhisperKit (~1.8 GB) loads when speech starts.
+        let box = dsp
+        box.vadQueue.async { [weak self] in
+            _ = box.ensureVADLoadedOnQueue { msg in
+                DispatchQueue.main.async { self?.onDebugLog?(msg) }
+            }
         }
         if !isPaused && role != .activeDictation {
             ensureAlwaysAliveRunning()
@@ -613,7 +660,9 @@ final class AudioCaptureManager {
         if shouldStop {
             stopEngine()
         }
-        scheduleIdleUnload()
+        Task { @MainActor [weak self] in
+            await self?.unloadWhisperIfIdle(minIdleSec: 0)
+        }
     }
 
     func setAssistantPaused(_ paused: Bool) {
@@ -790,13 +839,15 @@ final class AudioCaptureManager {
             windowClipTime: 0.0,
             suppressBlank: true,
             logProbThreshold: -1.0,
-            noSpeechThreshold: 0.65
+            noSpeechThreshold: 0.65,
+            concurrentWorkerCount: 2
         )
     }
 
     private func transcribeEnglishDetailed(_ samples: [Float]) async throws -> (text: String, avgLogprob: Float, noSpeechProb: Float) {
         let options = Self.defaultDecodingOptions()
         let results = try await whisperWorker.transcribe(audioArray: samples, options: options)
+        scheduleIdleUnload()
         let segments = results.flatMap(\.segments)
         let keptSegments = segments.filter { $0.noSpeechProb <= 0.65 }
 
@@ -933,6 +984,8 @@ final class AudioCaptureManager {
 
         var monoInputFormat: AVAudioFormat?
         var converter: AVAudioConverter?
+        var cachedMonoBuf: AVAudioPCMBuffer?
+        var cachedOutBuf: AVAudioPCMBuffer?
         let box = dsp
 
         input.installTap(onBus: 0, bufferSize: 2048, format: nil) { [weak self] buffer, _ in
@@ -950,12 +1003,14 @@ final class AudioCaptureManager {
                 if let monoFmt = monoInputFormat {
                     converter = AVAudioConverter(from: monoFmt, to: targetFormat)
                 }
+                cachedMonoBuf = nil
             }
 
-            guard let monoFmt = monoInputFormat,
-                  let conv = converter,
-                  let monoBuf = AVAudioPCMBuffer(pcmFormat: monoFmt, frameCapacity: frames),
-                  let dst = monoBuf.floatChannelData?[0] else {
+            guard let monoFmt = monoInputFormat, let conv = converter else { return }
+            if cachedMonoBuf == nil || cachedMonoBuf!.frameCapacity < frames {
+                cachedMonoBuf = AVAudioPCMBuffer(pcmFormat: monoFmt, frameCapacity: frames)
+            }
+            guard let monoBuf = cachedMonoBuf, let dst = monoBuf.floatChannelData?[0] else {
                 return
             }
             monoBuf.frameLength = frames
@@ -974,7 +1029,10 @@ final class AudioCaptureManager {
 
             let ratio = 16000.0 / max(srcRate, 1.0)
             let outCap = AVAudioFrameCount(max(64, ceil(Double(frames) * ratio) + 16))
-            guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCap) else { return }
+            if cachedOutBuf == nil || cachedOutBuf!.frameCapacity < outCap {
+                cachedOutBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCap)
+            }
+            guard let outBuffer = cachedOutBuf else { return }
 
             var convError: NSError?
             var used = false
@@ -1069,9 +1127,13 @@ final class AudioCaptureManager {
     private func scheduleIdleUnload() {
         idleUnloadTask?.cancel()
         idleUnloadTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 180_000_000_000)
-            guard let self, !self.alwaysAliveEnabled, self.audioEngine == nil else { return }
-            await self.whisperWorker.unload()
+            guard let self else { return }
+            let gen = await self.whisperWorker.markActivity()
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            guard !Task.isCancelled else { return }
+            let activeRole = self.dsp.bufferLock.withLock { self.dsp.role }
+            guard activeRole != .activeDictation, self.assistantTranscribeTask == nil else { return }
+            await self.whisperWorker.unloadIfUnused(expectedGen: gen)
         }
     }
 

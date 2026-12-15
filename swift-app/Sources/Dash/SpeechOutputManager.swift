@@ -14,7 +14,7 @@ final class SpeechOutputManager: NSObject, AVAudioPlayerDelegate {
 
     private var thinkingPlayer: AVAudioPlayer?
     private var thinkingBuffers: [Data] = []
-    private var lastThinkingCueAt: TimeInterval = 0
+    private var lastThinkingCueAt: TimeInterval = -.infinity
     private var lastThinkingVariant: Int = -1
     private var echoGuardReported = false
 
@@ -113,13 +113,13 @@ final class SpeechOutputManager: NSObject, AVAudioPlayerDelegate {
         notifyEchoGuardIfChanged()
     }
 
-    /// Plays a gentle, humanized "hmmmm" vocalized hum ~45% of the time when thinking lasts >= 0.65s, staying silent otherwise.
+    /// Plays a warm, flowing human "hmmmmmmmm" thinking sound ~50% of the time when thinking lasts >= 0.6s, staying silent otherwise.
     func maybePlayThinkingCue(forceForTest: Bool = false) {
         guard !isSpeaking, !isPlayingThinkingCue else { return }
         let now = ProcessInfo.processInfo.systemUptime
         if !forceForTest {
-            guard now - lastThinkingCueAt >= 8.0 else { return }
-            guard Double.random(in: 0.0..<1.0) < 0.45 else { return }
+            guard now - lastThinkingCueAt >= 7.0 else { return }
+            guard Double.random(in: 0.0..<1.0) < 0.50 else { return }
         }
 
         if thinkingBuffers.isEmpty {
@@ -138,7 +138,7 @@ final class SpeechOutputManager: NSObject, AVAudioPlayerDelegate {
 
         guard let player = try? AVAudioPlayer(data: thinkingBuffers[nextIdx]) else { return }
         player.delegate = self
-        player.volume = 0.34
+        player.volume = 0.62
         player.prepareToPlay()
         if player.play() {
             thinkingPlayer = player
@@ -152,11 +152,15 @@ final class SpeechOutputManager: NSObject, AVAudioPlayerDelegate {
 
     private func stopThinkingCue(notifyEcho: Bool) {
         if let player = thinkingPlayer {
-            if player.isPlaying {
-                player.setVolume(0.0, fadeDuration: 0.08)
-                player.stop()
-            }
             thinkingPlayer = nil
+            if player.isPlaying {
+                player.setVolume(0.0, fadeDuration: 0.14)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    if player.isPlaying {
+                        player.stop()
+                    }
+                }
+            }
         }
         if notifyEcho {
             notifyEchoGuardIfChanged()
@@ -181,39 +185,44 @@ final class SpeechOutputManager: NSObject, AVAudioPlayerDelegate {
         }
     }
 
-    /// Synthesizes a closed-mouth nasal human "hmmmm" WAV buffer (soft breath onset, vocal-tract formants, natural pitch contour).
+    /// Synthesizes a long, warm, natural flowing human "hmmmmmmmmmmmmmm" WAV buffer with glottal harmonics, modulated aspiration, and organic prosody.
     static func synthesizeThinkingHumWav(variant: Int) -> Data {
         let sampleRate = 24000
         let durationSec: Double
         let basePitch: Double
-        let pitchRiseHz: Double
-        let pitchEndDropHz: Double
+        let endSlopeHz: Double
+        let midDipHz: Double
         switch variant {
         case 0:
-            durationSec = 0.72
-            basePitch = 148.0
-            pitchRiseHz = 7.0
-            pitchEndDropHz = 9.0
+            durationSec = 2.05
+            basePitch = 144.0
+            endSlopeHz = 7.0
+            midDipHz = -3.0
         case 1:
-            durationSec = 1.08
-            basePitch = 136.0
-            pitchRiseHz = 5.0
-            pitchEndDropHz = 12.0
+            durationSec = 2.55
+            basePitch = 135.0
+            endSlopeHz = -8.0
+            midDipHz = 5.0
         default:
-            durationSec = 0.88
-            basePitch = 142.0
-            pitchRiseHz = 10.0
-            pitchEndDropHz = 6.0
+            durationSec = 1.85
+            basePitch = 148.0
+            endSlopeHz = -10.0
+            midDipHz = 4.0
         }
 
         let count = Int(Double(sampleRate) * durationSec)
+        var rawSamples = [Double](repeating: 0.0, count: count)
         var pcm = [Int16](repeating: 0, count: count)
 
-        // Formant resonator state for warm closed-lips nasal [m] spectrum (F1 ~ 265 Hz, F2 ~ 960 Hz)
+        // Formant resonators for closed-lips bilabial nasal [m]: F1 (~265 Hz), F2 (~910 Hz), soft upper chest/nasal F3 (~2240 Hz)
         var y1a = 0.0, y2a = 0.0
         var y1b = 0.0, y2b = 0.0
-        var breathLp = 0.0
+        var y1c = 0.0, y2c = 0.0
+        var breathLp1 = 0.0
+        var breathLp2 = 0.0
         var glottalPhase = 0.0
+        var lastIntCycle = 0
+        var cyclePitchJitter = 0.0
         var seed: UInt64 = UInt64(0x9E37_79B9_7F4A_7C15 &+ UInt64(variant * 7919))
 
         func nextNoise() -> Double {
@@ -222,58 +231,80 @@ final class SpeechOutputManager: NSObject, AVAudioPlayerDelegate {
             return norm * 2.0 - 1.0
         }
 
-        let r1 = exp(-.pi * 65.0 / Double(sampleRate))
+        let r1 = exp(-.pi * 58.0 / Double(sampleRate))
         let w1 = 2.0 * .pi * 265.0 / Double(sampleRate)
-        let a1 = -2.0 * r1 * cos(w1)
-        let a2 = r1 * r1
+        let a1 = -2.0 * r1 * cos(w1), a2 = r1 * r1
 
-        let r2 = exp(-.pi * 120.0 / Double(sampleRate))
-        let w2 = 2.0 * .pi * 960.0 / Double(sampleRate)
-        let b1 = -2.0 * r2 * cos(w2)
-        let b2 = r2 * r2
+        let r2 = exp(-.pi * 110.0 / Double(sampleRate))
+        let w2 = 2.0 * .pi * 910.0 / Double(sampleRate)
+        let b1 = -2.0 * r2 * cos(w2), b2 = r2 * r2
 
+        let r3 = exp(-.pi * 160.0 / Double(sampleRate))
+        let w3 = 2.0 * .pi * 2240.0 / Double(sampleRate)
+        let c1 = -2.0 * r3 * cos(w3), c2 = r3 * r3
+
+        var maxAbs = 0.0001
         for i in 0..<count {
             let t = Double(i) / Double(sampleRate)
-            let progress = t / durationSec
+            let p = t / durationSec
 
-            // Natural thinking prosody: gentle rise in first ~35%, calm fall toward tail, soft vibrato
-            let arch = progress < 0.35
-                ? sin((progress / 0.35) * (.pi * 0.5)) * pitchRiseHz
-                : pitchRiseHz - ((progress - 0.35) / 0.65) * (pitchRiseHz + pitchEndDropHz)
-            let vibrato = sin(2.0 * .pi * 4.7 * t) * 1.4
-            let f0 = max(95.0, basePitch + arch + vibrato)
+            // Natural thinking pitch trajectory: smooth S-curve drift + gentle ponder contour + late-blooming vocal vibrato
+            let onsetRise = 4.0 * sin(min(1.0, p / 0.25) * (.pi * 0.5))
+            let midArch = midDipHz * sin(.pi * p)
+            let lateInflect = endSlopeHz * (p * p)
+            let slowDrift = 1.8 * sin(2.0 * .pi * 0.65 * t + 0.4) + 1.1 * cos(2.0 * .pi * 1.15 * t)
+            let vibratoDepth = min(1.0, max(0.0, (t - 0.30) / 0.55)) * 1.65
+            let vibrato = vibratoDepth * sin(2.0 * .pi * 4.65 * t)
+            let f0 = max(92.0, basePitch + onsetRise + midArch + lateInflect + slowDrift + vibrato + cyclePitchJitter)
 
             glottalPhase += f0 / Double(sampleRate)
-            if glottalPhase >= 1.0 { glottalPhase -= 1.0 }
-
-            // Soft glottal pulse harmonics (natural warmth without harsh saw buzz)
-            var source = 0.0
-            for k in 1...8 {
-                let amp = 1.0 / pow(Double(k), 1.35)
-                source += amp * sin(2.0 * .pi * Double(k) * glottalPhase)
+            if glottalPhase >= 1.0 {
+                glottalPhase -= 1.0
+                lastIntCycle &+= 1
+                // Realistic micro-jitter (human vocal fold period variation +-0.45 Hz smoothed)
+                cyclePitchJitter = cyclePitchJitter * 0.65 + (nextNoise() * 0.45) * 0.35
             }
-            source *= 0.42
 
-            // Initial soft aspirated [h] onset over the first ~140ms
+            // Soft open-quotient glottal harmonic pulse with effort-coupled brightness (alive & continuous, never organ-like)
+            let effort = 0.85 + 0.15 * sin(.pi * p)
+            var source = 0.0
+            for k in 1...12 {
+                let roll = pow(Double(k), 1.48 - 0.10 * effort)
+                let harmonicAmp = 1.0 / roll
+                source += harmonicAmp * sin(2.0 * .pi * Double(k) * glottalPhase + Double(k) * 0.18)
+            }
+            source *= 0.36
+
+            // Continuous warm modulated aspiration breath (gives human throat/air life throughout the hum)
             let rawN = nextNoise()
-            breathLp = breathLp * 0.82 + rawN * 0.18
-            let breathEnv = exp(-t / 0.075) * 0.14
+            breathLp1 = breathLp1 * 0.84 + rawN * 0.16
+            breathLp2 = breathLp2 * 0.94 + breathLp1 * 0.06
+            let onsetBreath = exp(-t / 0.14) * 0.16
+            let continuousBreath = 0.032 * (0.7 + 0.3 * sin(2.0 * .pi * f0 * t))
 
             let res1 = source - a1 * y1a - a2 * y2a
-            y2a = y1a
-            y1a = res1
-
+            y2a = y1a; y1a = res1
             let res2 = source - b1 * y1b - b2 * y2b
-            y2b = y1b
-            y1b = res2
+            y2b = y1b; y1b = res2
+            let res3 = source - c1 * y1c - c2 * y2c
+            y2c = y1c; y1c = res3
 
-            // Fade in smoothly (120ms) and taper cleanly (260ms)
-            let attack = min(1.0, t / 0.12)
-            let release = t > (durationSec - 0.26) ? max(0.0, (durationSec - t) / 0.26) : 1.0
-            let env = 0.5 - 0.5 * cos(.pi * min(attack, release))
+            // Smooth attack (0.20s), gentle continuous chest flow swell, long gradual breath taper (0.48s)
+            let attack = min(1.0, t / 0.20)
+            let release = t > (durationSec - 0.48) ? max(0.0, (durationSec - t) / 0.48) : 1.0
+            let flowSwell = 0.88 + 0.12 * sin(.pi * p)
+            let env = (0.5 - 0.5 * cos(.pi * min(attack, release))) * flowSwell
 
-            let mixed = ((res1 * 0.11 + res2 * 0.03 + source * 0.12) * env) + (breathLp * breathEnv)
-            let sample = max(-0.92, min(0.92, tanh(mixed))) * 0.32
+            let vocal = (res1 * 0.115 + res2 * 0.032 + res3 * 0.010 + source * 0.095) * env
+            let air = (breathLp1 * onsetBreath * min(1.0, t / 0.04)) + (breathLp2 * continuousBreath * env)
+            let mixed = vocal + air
+            rawSamples[i] = mixed
+            maxAbs = max(maxAbs, abs(mixed))
+        }
+
+        let normScale = 0.34 / maxAbs
+        for i in 0..<count {
+            let sample = max(-0.92, min(0.92, rawSamples[i] * normScale))
             pcm[i] = Int16(sample * Double(Int16.max))
         }
 

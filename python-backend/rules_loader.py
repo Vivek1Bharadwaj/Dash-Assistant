@@ -96,6 +96,22 @@ class RulesBundle:
             sections.append(extra_context.strip())
         return "\n\n".join(part for part in sections if part)
 
+    @staticmethod
+    def build_turn_context(
+        *,
+        active_app: str = "",
+        memories_text: str = "",
+        extra_context: str = "",
+    ) -> str:
+        sections: list[str] = []
+        if active_app:
+            sections.append(f"FRONTMOST APP RIGHT NOW: {active_app}")
+        if memories_text.strip():
+            sections.append(f"RECALLED USER MEMORIES (verified user notes):\n{memories_text.strip()}")
+        if extra_context.strip():
+            sections.append(extra_context.strip())
+        return "\n".join(sections)
+
 
 def load_rules(rules_dir: Path | None = None) -> RulesBundle:
     target = rules_dir or default_rules_dir()

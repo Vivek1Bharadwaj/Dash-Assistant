@@ -3,6 +3,7 @@ version: 1
 tiers:
   tier1_auto_run:
     - open_app
+    - type_text
     - web_search
     - fetch_webpage
     - read_screen_ocr
@@ -19,6 +20,7 @@ tiers:
     - run_app_action:open_url_safari
     - run_app_action:create_note
     - run_app_action:copy_to_clipboard
+    - run_app_action:type_text
 
   tier2_draft_confirm:
     - draft_communication
@@ -37,6 +39,7 @@ allowlisted_app_actions:
   - open_url_safari
   - create_note
   - copy_to_clipboard
+  - type_text
   - quit_app
 
 taint_sources:

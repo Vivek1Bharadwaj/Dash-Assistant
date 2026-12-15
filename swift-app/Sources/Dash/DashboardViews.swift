@@ -325,6 +325,7 @@ private struct HomeTabView: View {
         let q = queryText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
         queryText = ""
+        state.showBubbleOnKnot = false
         state.onSubmitPrompt?(q, mode)
     }
 }

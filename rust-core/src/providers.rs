@@ -90,7 +90,7 @@ pub fn resolve_model_for(settings: &ProfileSettings, provider: &str, override_mo
         };
     }
     match provider {
-        "gemini" => if tier_smart { "gemini-2.5-pro" } else { "gemini-2.5-flash" }.into(),
+        "gemini" => if tier_smart { "gemini-3.1-pro" } else { "gemini-3.5-flash" }.into(),
         "openai" => if tier_smart { "gpt-4o" } else { "gpt-4o-mini" }.into(),
         "anthropic" => if tier_smart { "claude-sonnet-4-5" } else { "claude-haiku-4-5" }.into(),
         "nvidia" => "nvidia/nemotron-3.5-super-vl-120b-a12b".into(),
@@ -175,6 +175,7 @@ pub async fn complete_chat(
                 "model": model,
                 "messages": msgs,
                 "stream": false,
+                "cache_prompt": true,
                 "max_tokens": max_tokens.min(1024),
                 "temperature": temp
             });
@@ -318,6 +319,7 @@ pub async fn stream_chat_sse(
             "model": model,
             "messages": msgs,
             "stream": true,
+            "cache_prompt": true,
             "max_tokens": req.max_tokens.unwrap_or(1024).min(1024),
             "temperature": req.temperature.unwrap_or(0.3)
         });
@@ -572,12 +574,22 @@ pub fn build_gemini_body(
                     call_names.insert(cid, fname.to_string());
                     let raw_args = tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("{}");
                     let parsed_args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
-                    parts.push(json!({
+                    let mut fc_part = json!({
                         "functionCall": {
                             "name": fname,
                             "args": parsed_args
                         }
-                    }));
+                    });
+                    if let Some(sig) = tc
+                        .get("thought_signature")
+                        .or_else(|| tc.get("thoughtSignature"))
+                        .or_else(|| tc.pointer("/extra_content/google/thought_signature"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        fc_part["thoughtSignature"] = Value::String(sig.to_string());
+                    }
+                    parts.push(fc_part);
                 }
             }
         }
@@ -656,6 +668,10 @@ async fn complete_gemini(
         return Err(scrub_keys(&format!("Gemini HTTP {}: {text}", status.as_u16()), settings));
     }
     let val: Value = serde_json::from_str(&text).map_err(|e| format!("Gemini JSON error: {e}"))?;
+    parse_gemini_response(&clean_model, &val)
+}
+
+pub fn parse_gemini_response(clean_model: &str, val: &Value) -> Result<Value, String> {
     let candidates = val.get("candidates").and_then(|c| c.as_array());
     if candidates.map(|c| c.is_empty()).unwrap_or(true) {
         if let Some(reason) = val.pointer("/promptFeedback/blockReason").and_then(|r| r.as_str()) {
@@ -670,21 +686,52 @@ async fn complete_gemini(
 
     let mut reply_text = String::new();
     let mut tool_calls = Vec::new();
+    let mut pending_thought_sig: Option<String> = None;
     for (idx, p) in parts.iter().enumerate() {
+        let is_thought = p.get("thought").and_then(|v| v.as_bool()).unwrap_or(false);
+        let part_sig = p
+            .get("thoughtSignature")
+            .or_else(|| p.get("thought_signature"))
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        if is_thought {
+            if let Some(sig) = part_sig {
+                pending_thought_sig = Some(sig);
+            }
+            continue;
+        }
+
         if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
             reply_text.push_str(t);
         }
         if let Some(fc) = p.get("functionCall") {
             let name = fc.get("name").and_then(|x| x.as_str()).unwrap_or("");
             let args = fc.get("args").cloned().unwrap_or(json!({}));
-            tool_calls.push(json!({
+            let sig = part_sig.or_else(|| pending_thought_sig.take());
+            let mut tc = json!({
                 "id": format!("call_gemini_{idx}"),
                 "type": "function",
                 "function": {
                     "name": name,
                     "arguments": serde_json::to_string(&args).unwrap_or_else(|_| "{}".into())
                 }
-            }));
+            });
+            if let Some(s) = sig {
+                tc["thought_signature"] = Value::String(s);
+            }
+            tool_calls.push(tc);
+        } else if let Some(sig) = part_sig {
+            pending_thought_sig = Some(sig);
+        }
+    }
+
+    if reply_text.trim().is_empty() && tool_calls.is_empty() {
+        if let Some(reason) = val.pointer("/candidates/0/finishReason").and_then(|r| r.as_str()) {
+            if !matches!(reason, "STOP" | "MAX_TOKENS") {
+                return Err(format!("Gemini stopped early: {reason}"));
+            }
         }
     }
 
@@ -926,7 +973,7 @@ mod tests {
         let s = ProfileSettings::default();
         let req = ChatCompletionRequest {
             provider: Some("gemini".into()),
-            model: Some("models/gemini-2.5-flash".into()),
+            model: Some("models/gemini-3.5-flash".into()),
             messages: vec![
                 ChatMessage { role: "system".into(), content: Value::String("Be concise.".into()), tool_calls: None, tool_call_id: None, name: None },
                 ChatMessage { role: "user".into(), content: Value::String("Find notes.md".into()), tool_calls: None, tool_call_id: None, name: None },
@@ -936,6 +983,7 @@ mod tests {
                     tool_calls: Some(json!([{
                         "id": "call_1",
                         "type": "function",
+                        "thought_signature": "sig_test_abc",
                         "function": { "name": "find_files", "arguments": "{\"query\":\"notes.md\"}" }
                     }])),
                     tool_call_id: None,
@@ -971,12 +1019,13 @@ mod tests {
             json_mode: None,
         };
 
-        let (gemini_model, gemini_body) = build_gemini_body(&req, "models/gemini-2.5-flash", 256, 0.2, &s);
-        assert_eq!(gemini_model, "gemini-2.5-flash");
+        let (gemini_model, gemini_body) = build_gemini_body(&req, "models/gemini-3.5-flash", 256, 0.2, &s);
+        assert_eq!(gemini_model, "gemini-3.5-flash");
         assert!(gemini_body.pointer("/tools/0/functionDeclarations/0/parameters/properties/max_results/default").is_none());
         let contents = gemini_body["contents"].as_array().unwrap();
         assert_eq!(contents[1]["role"], "model");
         assert_eq!(contents[1]["parts"][0]["functionCall"]["name"], "find_files");
+        assert_eq!(contents[1]["parts"][0]["thoughtSignature"], "sig_test_abc");
         assert_eq!(contents[2]["role"], "user");
         assert_eq!(contents[2]["parts"][0]["functionResponse"]["name"], "find_files");
 
@@ -1007,5 +1056,47 @@ mod tests {
         let merged_msgs = merged_anthropic["messages"].as_array().unwrap();
         assert_eq!(merged_msgs.len(), 1);
         assert_eq!(merged_msgs[0]["content"], "Part 1\nPart 2");
+
+        let raw_gemini = json!({
+            "candidates": [{
+                "finishReason": "STOP",
+                "content": {
+                    "parts": [
+                        { "thought": true, "text": "internal secret plan" },
+                        {
+                            "functionCall": { "name": "web_search", "args": { "query": "swift 6" } },
+                            "thoughtSignature": "sig_roundtrip_xyz"
+                        }
+                    ]
+                }
+            }]
+        });
+        let parsed_gemini = parse_gemini_response("gemini-3.5-flash", &raw_gemini).unwrap();
+        let parsed_msg = &parsed_gemini["choices"][0]["message"];
+        assert_eq!(parsed_msg["content"], "");
+        assert_eq!(parsed_msg["tool_calls"][0]["thought_signature"], "sig_roundtrip_xyz");
+
+        let replay_req = ChatCompletionRequest {
+            provider: Some("gemini".into()),
+            model: Some("gemini-3.5-flash".into()),
+            messages: vec![
+                ChatMessage { role: "user".into(), content: Value::String("search".into()), tool_calls: None, tool_call_id: None, name: None },
+                ChatMessage {
+                    role: "assistant".into(),
+                    content: parsed_msg["content"].clone(),
+                    tool_calls: Some(parsed_msg["tool_calls"].clone()),
+                    tool_call_id: None,
+                    name: None,
+                },
+            ],
+            tools: None,
+            stream: Some(false),
+            max_tokens: Some(128),
+            temperature: Some(0.1),
+            image_data_url: None,
+            json_mode: None,
+        };
+        let (_, replay_body) = build_gemini_body(&replay_req, "gemini-3.5-flash", 128, 0.1, &s);
+        assert_eq!(replay_body["contents"][1]["parts"][0]["thoughtSignature"], "sig_roundtrip_xyz");
     }
 }

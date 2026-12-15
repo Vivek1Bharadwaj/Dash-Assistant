@@ -7,6 +7,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Semaphore};
 
 pub const DEFAULT_MODEL_FILENAME: &str = "Qwen3.5-4B-Q4_K_M.gguf";
@@ -27,6 +28,7 @@ pub struct ModelStatus {
     pub last_error: Option<String>,
     pub llama_rss_mb: f64,
     pub core_rss_mb: f64,
+    pub llama_pid: Option<u32>,
 }
 
 struct RunnerInner {
@@ -37,6 +39,7 @@ struct RunnerInner {
     downloaded_bytes: u64,
     total_bytes: u64,
     last_error: Option<String>,
+    last_used_at: Instant,
 }
 
 pub struct LlamaRunner {
@@ -69,9 +72,32 @@ impl LlamaRunner {
                 downloaded_bytes: 0,
                 total_bytes: 0,
                 last_error: None,
+                last_used_at: Instant::now(),
             })),
             inference_lock: Arc::new(Semaphore::new(1)),
         }
+    }
+
+    pub async fn mark_used(&self) {
+        let mut inner = self.inner.lock().await;
+        inner.last_used_at = Instant::now();
+    }
+
+    pub async fn unload_if_idle(&self, max_idle: Duration) -> bool {
+        let Ok(_permit) = self.inference_lock.try_acquire() else {
+            return false;
+        };
+        let mut inner = self.inner.lock().await;
+        Self::reap_if_exited(&mut inner);
+        if inner.child.is_some() && inner.last_used_at.elapsed() >= max_idle {
+            if let Some(mut child) = inner.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            inner.port = None;
+            return true;
+        }
+        false
     }
 
     pub fn models_dir(&self) -> PathBuf {
@@ -125,6 +151,7 @@ impl LlamaRunner {
     }
 
     pub async fn status(&self) -> ModelStatus {
+        let _ = self.unload_if_idle(Duration::from_secs(240)).await;
         let child_pid = {
             let mut inner = self.inner.lock().await;
             Self::reap_if_exited(&mut inner);
@@ -158,6 +185,7 @@ impl LlamaRunner {
             last_error: inner.last_error.clone(),
             llama_rss_mb,
             core_rss_mb,
+            llama_pid: inner.child.as_ref().map(|c| c.id()),
         }
     }
 
@@ -304,6 +332,7 @@ impl LlamaRunner {
             Self::reap_if_exited(&mut inner);
             if inner.child.is_some() && inner.ctx_size == clamped_ctx {
                 if let Some(port) = inner.port {
+                    inner.last_used_at = Instant::now();
                     return Ok(format!("https://127.0.0.1:{port}"));
                 }
             }
@@ -352,6 +381,12 @@ impl LlamaRunner {
             &self.tls.key_path.to_string_lossy(),
             "-c",
             &clamped_ctx.to_string(),
+            "-b",
+            "512",
+            "-ub",
+            "256",
+            "--cache-ram",
+            "64",
             "-ctk",
             "q8_0",
             "-ctv",
@@ -393,6 +428,7 @@ impl LlamaRunner {
             inner.port = Some(port);
             inner.ctx_size = clamped_ctx;
             inner.last_error = None;
+            inner.last_used_at = Instant::now();
         }
 
         let base_url = format!("https://127.0.0.1:{port}");

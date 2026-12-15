@@ -39,6 +39,7 @@ from tools import (
     run_app_action,
     save_project_memory,
     search_project_memory,
+    type_text_into_active_field,
     web_search,
 )
 
@@ -171,7 +172,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "open_app",
-            "description": "Launch a macOS application by name (e.g., Safari, Notes, Finder, Terminal).",
+            "description": "Launch a macOS application by name (e.g., Safari, System Information, System Settings, Notes, Terminal).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -179,6 +180,25 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "target_url_or_path": {"type": "string"},
                 },
                 "required": ["app_name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "type_text",
+            "description": "Type or enter exact text directly into the currently focused macOS input field, chat box, editor, or text area without modifying clipboard permanently.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "Exact text to enter into the active input field."},
+                    "press_enter": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Set true ONLY if the user also explicitly asked to submit/send/press enter.",
+                    },
+                },
+                "required": ["text"],
             },
         },
     },
@@ -357,6 +377,11 @@ class BackendRuntime:
                 str(args.get("app_name") or ""),
                 str(args.get("target_url_or_path") or ""),
             )
+        elif tool_name == "type_text":
+            out = await type_text_into_active_field(
+                str(args.get("text") or ""),
+                press_enter=bool(args.get("press_enter", False)),
+            )
         elif tool_name == "web_search":
             out = await web_search(str(args.get("query") or ""), int(args.get("max_results", 5)))
         elif tool_name == "fetch_webpage":
@@ -443,9 +468,12 @@ class BackendRuntime:
             if hits:
                 memories_text = "\n".join(f"- {h['title']}: {h['text']}" for h in hits)
 
+        # Keep system prompt prefix static per (mode, spoken_output) so llama-server KV prompt cache hits across turns.
         system_prompt = self.rules.build_system_prompt(
             mode=req.mode,
             spoken_output=req.spoken_output,
+        )
+        turn_context = self.rules.build_turn_context(
             active_app=req.active_app,
             memories_text=memories_text,
         )
@@ -455,7 +483,8 @@ class BackendRuntime:
             content = str(item.get("content", "") or "")[:1200]
             if role in {"user", "assistant"} and content:
                 messages.append({"role": role, "content": content})
-        messages.append({"role": "user", "content": user_text})
+        final_user_content = f"[{turn_context}]\n\n{user_text}" if turn_context else user_text
+        messages.append({"role": "user", "content": final_user_content})
 
         tool_events: list[dict[str, Any]] = []
         max_steps = 4

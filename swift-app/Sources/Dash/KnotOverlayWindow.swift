@@ -38,7 +38,7 @@ struct KnotOverlayView: View {
     @FocusState private var promptFocused: Bool
 
     private var hasCards: Bool {
-        state.showAskField || !state.bubbleText.isEmpty || state.showTour || state.pendingConfirmation != nil
+        state.showAskField || state.showTour || state.pendingConfirmation != nil
     }
 
     var body: some View {
@@ -103,7 +103,7 @@ struct KnotOverlayView: View {
             )
             .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
 
-            if state.showAskField || !state.bubbleText.isEmpty || state.pendingConfirmation != nil {
+            if state.showAskField || state.pendingConfirmation != nil {
                 cardsStack
                     .frame(width: 340)
             }
@@ -142,7 +142,7 @@ struct KnotOverlayView: View {
         if state.showTour {
             tourCard
         }
-        if !state.bubbleText.isEmpty {
+        if state.showBubbleOnKnot && state.showAskField && !state.bubbleText.isEmpty {
             speechBubbleCard
         }
         if state.showAskField {
@@ -219,7 +219,7 @@ struct KnotOverlayView: View {
             size: 126,
             islandMode: false
         )
-        .background(Circle().fill(Color.black.opacity(0.008)))
+        .background(Circle().fill(Color.black.opacity(0.025)))
         .overlay(
             KnotDragHandle(
                 state: state,
@@ -227,6 +227,7 @@ struct KnotOverlayView: View {
                 onTap: { handleKnotTap() },
                 onOpenAsk: {
                     withAnimation(.spring(response: 0.25, dampingFraction: 0.78)) {
+                        state.showBubbleOnKnot = false
                         state.showAskField = true
                     }
                     promptFocused = true
@@ -247,6 +248,7 @@ struct KnotOverlayView: View {
     private func toggleAskField() {
         withAnimation(.spring(response: 0.25, dampingFraction: 0.78)) {
             state.showAskField.toggle()
+            state.showBubbleOnKnot = false
         }
         if state.showAskField {
             promptFocused = true
@@ -325,7 +327,10 @@ struct KnotOverlayView: View {
                 .buttonStyle(.plain)
 
                 Button(action: {
-                    withAnimation { state.bubbleText = "" }
+                    withAnimation {
+                        state.showBubbleOnKnot = false
+                        state.bubbleText = ""
+                    }
                 }) {
                     Image(systemName: "xmark")
                         .font(.system(size: 10.5, weight: .bold))
@@ -413,7 +418,7 @@ struct KnotOverlayView: View {
     private var cardsStack: some View {
         VStack(spacing: 8) {
             if let req = state.pendingConfirmation { confirmationCard(req) }
-            if !state.bubbleText.isEmpty { speechBubbleCard }
+            if state.showBubbleOnKnot && state.showAskField && !state.bubbleText.isEmpty { speechBubbleCard }
             if state.showAskField { quickAskBar }
         }
     }
@@ -422,6 +427,7 @@ struct KnotOverlayView: View {
         let prompt = state.promptDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return }
         state.promptDraft = ""
+        state.showBubbleOnKnot = true
         state.onSubmitPrompt?(prompt, state.currentMode)
     }
 }
@@ -539,7 +545,7 @@ final class KnotOverlayWindow: NSPanel {
 
     private func observeStateForReposition() {
         state.$showAskField
-            .combineLatest(state.$bubbleText, state.$showTour, state.$pendingConfirmation)
+            .combineLatest(state.$showBubbleOnKnot, state.$showTour, state.$pendingConfirmation)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _, _, _, _ in
                 self?.reposition()
@@ -548,7 +554,7 @@ final class KnotOverlayWindow: NSPanel {
     }
 
     private var hasExpandedCards: Bool {
-        state.showAskField || !state.bubbleText.isEmpty || state.showTour || state.pendingConfirmation != nil
+        state.showAskField || state.showTour || state.pendingConfirmation != nil
     }
 
     private func currentKnotCenterFromFrame() -> NSPoint {
@@ -678,11 +684,14 @@ private final class KnotDragHandleNSView: NSView {
     var onTap: (() -> Void)?
     var onOpenAsk: (() -> Void)?
 
+    private var activeStartMouse: NSPoint?
+    private var activeDidDrag = false
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        // WindowServer passes clicks through pixels below alpha ~0.004; 0.008 keeps the full knot circle draggable.
-        layer?.backgroundColor = NSColor(white: 0, alpha: 0.008).cgColor
+        // Keep >= 0.025 alpha across the knot circle so macOS WindowServer always delivers mouse clicks and drags.
+        layer?.backgroundColor = NSColor(white: 0, alpha: 0.025).cgColor
     }
 
     @available(*, unavailable)
@@ -693,34 +702,52 @@ private final class KnotDragHandleNSView: NSView {
     override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        let r = min(bounds.width, bounds.height) * 0.5
+        guard r > 0 else { return nil }
+        let dist = hypot(local.x - bounds.midX, local.y - bounds.midY)
+        return dist <= r ? self : nil
+    }
+
     override func mouseDown(with event: NSEvent) {
         guard let panel = window as? KnotOverlayWindow else {
             super.mouseDown(with: event)
             return
         }
         let startMouse = NSEvent.mouseLocation
+        activeStartMouse = startMouse
+        activeDidDrag = false
         panel.beginKnotDrag(startMouse: startMouse)
-        var dragged = false
+    }
 
-        while let tracked = NSApp.nextEvent(
-            matching: [.leftMouseDragged, .leftMouseUp],
-            until: .distantFuture,
-            inMode: .eventTracking,
-            dequeue: true
-        ) {
-            let current = NSEvent.mouseLocation
-            if tracked.type == .leftMouseDragged {
-                if !dragged && hypot(current.x - startMouse.x, current.y - startMouse.y) >= 4.0 {
-                    dragged = true
-                }
-                if dragged {
-                    panel.dragKnot(to: current)
-                }
-            } else if tracked.type == .leftMouseUp {
-                break
-            }
+    override func mouseDragged(with event: NSEvent) {
+        guard let panel = window as? KnotOverlayWindow, let startMouse = activeStartMouse else {
+            super.mouseDragged(with: event)
+            return
         }
+        let current = NSEvent.mouseLocation
+        if !activeDidDrag && hypot(current.x - startMouse.x, current.y - startMouse.y) >= 4.0 {
+            activeDidDrag = true
+        }
+        if activeDidDrag {
+            panel.dragKnot(to: current)
+        }
+    }
 
+    override func mouseUp(with event: NSEvent) {
+        guard let panel = window as? KnotOverlayWindow, let startMouse = activeStartMouse else {
+            super.mouseUp(with: event)
+            return
+        }
+        let current = NSEvent.mouseLocation
+        if !activeDidDrag && hypot(current.x - startMouse.x, current.y - startMouse.y) >= 4.0 {
+            activeDidDrag = true
+            panel.dragKnot(to: current)
+        }
+        let dragged = activeDidDrag
+        activeStartMouse = nil
+        activeDidDrag = false
         panel.endKnotDrag(didDrag: dragged)
         if !dragged {
             onTap?()

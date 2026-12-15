@@ -19,6 +19,7 @@ def _find_dash_ocr_binary() -> Path | None:
     candidates = [
         root / "swift-app" / ".build" / "release" / "dash-ocr",
         root / "swift-app" / ".build" / "debug" / "dash-ocr",
+        Path(__file__).resolve().parent.parent.parent / "bin" / "dash-ocr",
         Path(__file__).resolve().parent.parent / "bin" / "dash-ocr",
     ]
     for cand in candidates:

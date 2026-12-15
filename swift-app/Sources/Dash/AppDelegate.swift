@@ -264,9 +264,9 @@ enum RuntimeSelfTest {
 
         var testSettings = AppSettings.default
         testSettings.smart = true
-        testSettings.setModel("gemini-2.5-pro-test", for: "gemini")
-        let smartModelOk = testSettings.modelName(for: "gemini") == "gemini-2.5-pro-test"
-            && testSettings.models["gemini"]?.fast == "gemini-2.5-flash"
+        testSettings.setModel("gemini-3.1-pro-test", for: "gemini")
+        let smartModelOk = testSettings.modelName(for: "gemini") == "gemini-3.1-pro-test"
+            && testSettings.models["gemini"]?.fast == "gemini-3.5-flash"
 
         let migTmp = FileManager.default.temporaryDirectory.appendingPathComponent("dash-mig-\(UUID().uuidString)")
         let migLegacy = migTmp.appendingPathComponent("NusCompanion")
@@ -308,13 +308,59 @@ enum RuntimeSelfTest {
         let bottomRightLayout = KnotOverlayWindow.computeFloatingLayout(knotCenter: NSPoint(x: 1350, y: 90), visibleFrame: screenRect, hasCards: true)
         let knotLayoutOk = !topLeftLayout.knotOnRight && topLeftLayout.cardsBelow && bottomRightLayout.knotOnRight && !bottomRightLayout.cardsBelow
 
+        let humWav0 = SpeechOutputManager.synthesizeThinkingHumWav(variant: 0)
+        let humWav1 = SpeechOutputManager.synthesizeThinkingHumWav(variant: 1)
+        var humPeak: Int16 = 0
+        if humWav0.count > 44 {
+            humWav0.subdata(in: 44..<humWav0.count).withUnsafeBytes { raw in
+                let samples = raw.bindMemory(to: Int16.self)
+                for s in samples {
+                    let absVal = s == Int16.min ? Int16.max : abs(s)
+                    if absVal > humPeak { humPeak = absVal }
+                }
+            }
+        }
+        let humOk = humWav0.count > 80000
+            && humWav1.count > 95000
+            && humPeak >= 5000
+            && String(data: humWav0.prefix(4), encoding: .ascii) == "RIFF"
+
+        var knotDragOk = true
+        if !NSScreen.screens.isEmpty {
+            let defaults = UserDefaults.standard
+            let oldHas = defaults.object(forKey: "DashKnotHasCustomCenter")
+            let oldX = defaults.object(forKey: "DashKnotCustomCenterX")
+            let oldY = defaults.object(forKey: "DashKnotCustomCenterY")
+            defer {
+                if let oldHas { defaults.set(oldHas, forKey: "DashKnotHasCustomCenter") } else { defaults.removeObject(forKey: "DashKnotHasCustomCenter") }
+                if let oldX { defaults.set(oldX, forKey: "DashKnotCustomCenterX") } else { defaults.removeObject(forKey: "DashKnotCustomCenterX") }
+                if let oldY { defaults.set(oldY, forKey: "DashKnotCustomCenterY") } else { defaults.removeObject(forKey: "DashKnotCustomCenterY") }
+            }
+            defaults.removeObject(forKey: "DashKnotHasCustomCenter")
+            let testState = DashAppState()
+            let panel = KnotOverlayWindow(state: testState)
+            let startOrigin = panel.frame.origin
+            panel.beginKnotDrag(startMouse: NSPoint(x: 1200, y: 120))
+            panel.dragKnot(to: NSPoint(x: 800, y: 420))
+            panel.endKnotDrag(didDrag: true)
+            let draggedOrigin = panel.frame.origin
+            knotDragOk = abs(draggedOrigin.x - startOrigin.x) > 50
+                && abs(draggedOrigin.y - startOrigin.y) > 50
+                && !testState.showAskField
+        }
+
         let pillVm = PillViewModel()
         pillVm.mode = .pushToTalk
+        pillVm.animateRightOptionDictation = true
+        pillVm.audioLevel = 0.65
         pillVm.finishDictationToIdle()
-        let pillIdleOk = pillVm.mode == .idle
+        let pillIdleOk = pillVm.mode == .idle && !pillVm.animateRightOptionDictation && pillVm.audioLevel == 0.0
 
         let echoFilteredOk = AudioCaptureManager.isLikelyAssistantEcho("hello there I am dash", activeSpokenLowerText: "hello there i am dash ready to help")
             && !AudioCaptureManager.isLikelyAssistantEcho("hey dash stop", activeSpokenLowerText: "the weather outside is sunny")
+
+        let selfFootprintMb = AppDelegate.currentAppPhysFootprintMb()
+        let footprintOk = selfFootprintMb > 0 && selfFootprintMb < 2048
 
         let passed = aliveToggled == 1
             && pttStarted == 1
@@ -331,9 +377,12 @@ enum RuntimeSelfTest {
             && shiftBlockedOk
             && dualReleaseLeft == 1
             && knotLayoutOk
+            && knotDragOk
             && pillIdleOk
+            && humOk
+            && footprintOk
             && echoFilteredOk
-        print("verifyLogic: alive=\(aliveToggled) ptt=(\(pttStarted),\(pttEnded)) locked=\(lockedToggled) cancel=\(cancelled) space=\(spaced) wake=\(wakeOk) brand=\(brandOk) smartModel=\(smartModelOk) migrate=\(migrationOk) vad=\(vadOk) voice=(\(synth.voiceName),\(synth.bytes)B) shiftGuard=\(shiftBlockedOk) dualOpt=\(dualReleaseLeft) knot=\(knotLayoutOk) pillIdle=\(pillIdleOk) echo=\(echoFilteredOk) => \(passed)")
+        print("verifyLogic: alive=\(aliveToggled) ptt=(\(pttStarted),\(pttEnded)) locked=\(lockedToggled) cancel=\(cancelled) space=\(spaced) wake=\(wakeOk) brand=\(brandOk) smartModel=\(smartModelOk) migrate=\(migrationOk) vad=\(vadOk) voice=(\(synth.voiceName),\(synth.bytes)B) shiftGuard=\(shiftBlockedOk) dualOpt=\(dualReleaseLeft) knot=\(knotLayoutOk) knotDrag=\(knotDragOk) pillIdle=\(pillIdleOk) hum=\(humOk) memMB=\(selfFootprintMb) echo=\(echoFilteredOk) => \(passed)")
         return passed
     }
 
@@ -487,17 +536,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pollTimer: Timer?
     private var isPolling = false
     private var hasAutoTriggeredModelDownload = false
+    private var hasAutoWarmedLocalModel = false
     private var errorResetTask: Task<Void, Never>?
     private var doneResetTask: Task<Void, Never>?
+    private var thinkingCueTask: Task<Void, Never>?
     private var isShuttingDown = false
     private var isTurnBusy = false
     private var isDictating = false
+    private var isDictatingViaRightOption = false
     private var isLockedDictating = false
     private var alwaysAliveStarted = false
     private var dictationSessionGen: UInt64 = 0
     private var recentHistory: [[String: String]] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        URLCache.shared = URLCache(memoryCapacity: 0, diskCapacity: 0, directory: nil)
         let logoURL = paths.resourcesDir.appendingPathComponent("resources/logo.png")
         let bundledLogo = paths.resourcesDir.appendingPathComponent("logo.png")
         let chosenLogo = FileManager.default.fileExists(atPath: bundledLogo.path) ? bundledLogo : logoURL
@@ -616,6 +669,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func openDashboardMenu() { dashboardController?.showAndFocus() }
     @objc private func toggleQuickAskMenu() {
         appState.showAskField.toggle()
+        appState.showBubbleOnKnot = false
         knotOverlay?.showOverlay()
         if appState.showAskField {
             NSApp.activate(ignoringOtherApps: true)
@@ -662,6 +716,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             await self.refreshAllState()
             if self.appState.settings.alwaysAlive {
                 self.enableAlwaysAliveLoop()
+            } else {
+                // Only load tiny SileroVAD (~35 MB) at launch; WhisperKit loads on demand when speaking/dictating to keep RAM under cap.
+                let audio = self.audioManager
+                Task.detached(priority: .utility) {
+                    _ = await audio.ensureVADLoaded()
+                }
             }
             self.autoEnsureLocalModelIfNeeded()
             self.startPollingAndProactive()
@@ -724,6 +784,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         env["DASH_RULES_DIR"] = paths.resourcesDir.appendingPathComponent("rules").path
         env["DASH_EMBEDDINGS_DIR"] = paths.resourcesDir.appendingPathComponent("memory/embeddings").path
         if let ocr = paths.ocrBin { env["DASH_OCR_BIN"] = ocr.path }
+        if let hands = paths.handsBin { env["DASH_HANDS_BIN"] = hands.path }
+        env["DASH_SELF_PID"] = "\(ProcessInfo.processInfo.processIdentifier)"
         env["PYTHONPATH"] = pyDir.path
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         proc.environment = env
@@ -779,7 +841,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         hotkeyManager.onDictationHoldStart = { [weak self] in
-            self?.startDictation(locked: false)
+            self?.startDictation(locked: false, viaRightOption: true)
         }
 
         hotkeyManager.onDictationHoldEnd = { [weak self] in
@@ -791,7 +853,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if self.isLockedDictating {
                 self.finishDictation()
             } else {
-                self.startDictation(locked: true)
+                self.startDictation(locked: true, viaRightOption: true)
             }
         }
 
@@ -807,14 +869,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if self.speechManager.isSpeaking {
                 self.speechManager.stop()
                 self.appState.knotState = .idle
-                self.pillViewModel.setIdleUnlessActive()
                 return true
             }
             return false
         }
 
         pillViewModel.onStartHandsFreeDictation = { [weak self] in
-            self?.startDictation(locked: true)
+            self?.startDictation(locked: true, viaRightOption: false)
         }
         pillViewModel.onConfirmHandsFreeDictation = { [weak self] in
             self?.finishDictation()
@@ -828,23 +889,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         audioManager.onAudioLevel = { [weak self] level in
             guard let self else { return }
-            self.pillViewModel.audioLevel = level
             self.appState.audioMeter.level = level
+            // Bottom pill only animates while speaking via the Right Option dictation shortcut.
+            if self.isDictating && self.isDictatingViaRightOption {
+                self.pillViewModel.audioLevel = level
+            }
         }
 
         audioManager.onAssistantUserSpeakingChanged = { [weak self] speaking in
             guard let self else { return }
             if speaking {
-                if self.pillViewModel.mode == .idle {
-                    self.pillViewModel.mode = .listening
-                }
                 if self.appState.knotState == .idle || self.appState.knotState == .done {
                     self.appState.knotState = .listening
                 }
             } else {
-                if self.pillViewModel.mode == .listening {
-                    self.pillViewModel.setIdleUnlessActive()
-                }
                 if self.appState.knotState == .listening {
                     self.appState.knotState = .idle
                 }
@@ -855,22 +913,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.speechManager.stop()
             self.appState.knotState = .listening
-            if self.pillViewModel.mode == .idle || self.pillViewModel.mode == .speaking {
-                self.pillViewModel.mode = .listening
-            }
+        }
+
+        speechManager.onEchoGuardChanged = { [weak self] outputtingAudio in
+            self?.audioManager.setAssistantSpeaking(outputtingAudio)
         }
 
         speechManager.onSpeakingStateChanged = { [weak self] speaking in
             guard let self else { return }
-            self.audioManager.setAssistantSpeaking(speaking)
             if speaking {
+                self.cancelThinkingCue()
                 self.doneResetTask?.cancel()
                 self.appState.knotState = .speaking
-                if self.pillViewModel.mode != .pushToTalk && self.pillViewModel.mode != .handsFree {
-                    self.pillViewModel.mode = .speaking
-                }
             } else {
-                self.pillViewModel.setIdleUnlessActive()
                 if self.appState.knotState == .speaking {
                     self.appState.knotState = .idle
                 }
@@ -879,9 +934,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func autoEnsureLocalModelIfNeeded() {
-        guard appState.settings.provider == "local" else { return }
-        if let st = appState.modelStatus, !st.installed && !st.downloading && !hasAutoTriggeredModelDownload {
+        guard appState.settings.provider == "local", let st = appState.modelStatus else { return }
+        if !st.installed && !st.downloading && !hasAutoTriggeredModelDownload {
             hasAutoTriggeredModelDownload = true
+            Task { try? await coreClient.ensureModel() }
+        } else if st.installed && !st.running && !st.downloading && !hasAutoWarmedLocalModel {
+            // Pre-warm llama-server in the background on startup so the first local turn avoids 3-6s cold load.
+            hasAutoWarmedLocalModel = true
             Task { try? await coreClient.ensureModel() }
         }
     }
@@ -997,25 +1056,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         audioManager.startAlwaysAliveLoop { [weak self] transcript in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.appState.showBubbleOnKnot = false
                 await self.handleUserTurn(text: transcript, mode: self.appState.currentMode, spokenOutput: self.appState.settings.speakReplies)
             }
         }
         appState.whisperReady = true
     }
 
-    private func startDictation(locked: Bool) {
+    private func startDictation(locked: Bool, viaRightOption: Bool) {
         if speechManager.isSpeaking {
             speechManager.stop()
         }
+        cancelThinkingCue()
         doneResetTask?.cancel()
         errorResetTask?.cancel()
         dictationSessionGen &+= 1
         let gen = dictationSessionGen
         isDictating = true
+        isDictatingViaRightOption = viaRightOption
         isLockedDictating = locked
         hotkeyManager.syncLockedDictationState(locked)
         audioManager.setAssistantPaused(true)
-        pillViewModel.mode = locked ? .handsFree : .pushToTalk
+        pillViewModel.animateRightOptionDictation = viaRightOption
+        if viaRightOption || locked {
+            pillViewModel.mode = locked ? .handsFree : .pushToTalk
+        }
         appState.knotState = .listening
 
         Task { @MainActor [weak self] in
@@ -1027,8 +1092,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } catch {
                 guard self.dictationSessionGen == gen else { return }
                 self.isDictating = false
+                self.isDictatingViaRightOption = false
                 self.isLockedDictating = false
                 self.hotkeyManager.syncLockedDictationState(false)
+                self.pillViewModel.animateRightOptionDictation = false
                 self.pillViewModel.triggerErrorFlash()
                 self.appState.knotState = .error
                 self.appState.bubbleText = "Mic error: \(error.localizedDescription)"
@@ -1042,6 +1109,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dictationSessionGen &+= 1
         let gen = dictationSessionGen
         isDictating = false
+        isDictatingViaRightOption = false
         isLockedDictating = false
         hotkeyManager.syncLockedDictationState(false)
         // Never show a loading/thinking screen on the bottom floating pill; only the 3D Knot shows thinking.
@@ -1083,6 +1151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func cancelDictation() {
         dictationSessionGen &+= 1
         isDictating = false
+        isDictatingViaRightOption = false
         isLockedDictating = false
         hotkeyManager.syncLockedDictationState(false)
         audioManager.cancelDictationCapture()
@@ -1091,15 +1160,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appState.knotState = .idle
     }
 
+    private func scheduleThinkingCueIfNeeded() {
+        thinkingCueTask?.cancel()
+        thinkingCueTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard let self,
+                  !Task.isCancelled,
+                  self.appState.knotState == .thinking,
+                  !self.isDictating,
+                  self.appState.settings.sounds else { return }
+            self.speechManager.maybePlayThinkingCue()
+        }
+    }
+
+    private func cancelThinkingCue() {
+        thinkingCueTask?.cancel()
+        thinkingCueTask = nil
+        speechManager.stopThinkingCue()
+    }
+
     private func handleUserTurn(text: String, mode: String, spokenOutput: Bool) async {
         guard !isTurnBusy else { return }
         isTurnBusy = true
-        defer { isTurnBusy = false }
+        defer {
+            isTurnBusy = false
+            cancelThinkingCue()
+        }
 
         doneResetTask?.cancel()
         errorResetTask?.cancel()
         appState.knotState = .thinking
         pillViewModel.setIdleUnlessActive()
+        scheduleThinkingCueIfNeeded()
         let activeApp = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
 
         do {
@@ -1110,6 +1202,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 activeApp: activeApp,
                 history: recentHistory
             )
+            cancelThinkingCue()
             if (res["status"] as? String) == "needs_confirmation" {
                 let req = ConfirmationRequest(
                     approvalToken: (res["approval_token"] as? String) ?? "",
@@ -1139,6 +1232,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             await refreshCollectionsOnly()
         } catch {
+            cancelThinkingCue()
             appState.bubbleText = error.localizedDescription
             appState.knotState = .error
             pillViewModel.triggerErrorFlash()
@@ -1221,6 +1315,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 self.appState.pendingConfirmation = nil
                 self.appState.knotState = .thinking
+                if approved {
+                    self.scheduleThinkingCueIfNeeded()
+                }
+                defer { self.cancelThinkingCue() }
                 do {
                     let res = try await self.coreClient.approveTool(
                         token: req.approvalToken,
@@ -1229,6 +1327,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         mode: self.appState.currentMode,
                         spokenOutput: self.appState.settings.speakReplies
                     )
+                    self.cancelThinkingCue()
                     let reply = (res["reply"] as? String) ?? (approved ? "Done." : "Cancelled.")
                     self.appState.bubbleText = reply
                     let startedSpeech = (approved && self.appState.settings.speakReplies) ? self.speechManager.speak(reply) : false
@@ -1238,6 +1337,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                     await self.refreshCollectionsOnly()
                 } catch {
+                    self.cancelThinkingCue()
                     self.appState.bubbleText = error.localizedDescription
                     self.appState.knotState = .error
                     self.scheduleErrorRecovery()
@@ -1419,20 +1519,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateMemoryFootprintAsync() async {
-        var info = mach_task_basic_info()
-        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size) / 4
-        let kerr: kern_return_t = withUnsafeMutablePointer(to: &info) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: 1) {
-                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+        let appMb = Self.currentAppPhysFootprintMb()
+        let pyPid = pythonProcess?.isRunning == true ? pythonProcess!.processIdentifier : 0
+        let rustPid = rustProcess?.isRunning == true ? rustProcess!.processIdentifier : 0
+        let llamaPid = Int32(appState.modelStatus?.llamaPid ?? 0)
+        let fallbackLlama = appState.modelStatus?.rssMb ?? 0
+
+        let childMb = await Task.detached(priority: .utility) { () -> UInt64 in
+            let py = pyPid > 0 ? (Self.readPhysFootprintMb(pid: pyPid) ?? Self.readProcessRssMb(pid: pyPid)) : 0
+            let rust = rustPid > 0 ? (Self.readPhysFootprintMb(pid: rustPid) ?? 0) : 0
+            let llama: UInt64 = if llamaPid > 0 {
+                Self.readPhysFootprintMb(pid: llamaPid) ?? Self.readProcessRssMb(pid: llamaPid)
+            } else {
+                fallbackLlama
+            }
+            return py + rust + llama
+        }.value
+
+        let total = appMb + childMb
+        appState.totalMemoryMb = total
+        if total > 3950 && !isDictating && !isTurnBusy {
+            Task { @MainActor [weak self] in
+                await self?.audioManager.unloadWhisperIfIdle(minIdleSec: 10.0)
             }
         }
-        let appMb: UInt64 = kerr == KERN_SUCCESS ? UInt64(info.resident_size) / (1024 * 1024) : 0
-        let pyPid = pythonProcess?.isRunning == true ? pythonProcess!.processIdentifier : 0
-        let pyMb: UInt64 = pyPid > 0
-            ? await Task.detached(priority: .utility) { Self.readProcessRssMb(pid: pyPid) }.value
-            : 0
-        let llamaMb = appState.modelStatus?.rssMb ?? 0
-        appState.totalMemoryMb = appMb + pyMb + llamaMb
+    }
+
+    nonisolated static func currentAppPhysFootprintMb() -> UInt64 {
+        var vmInfo = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.stride / MemoryLayout<integer_t>.stride)
+        let kerr: kern_return_t = withUnsafeMutablePointer(to: &vmInfo) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: 1) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        guard kerr == KERN_SUCCESS, vmInfo.phys_footprint > 0 else { return 0 }
+        return UInt64(vmInfo.phys_footprint) / (1024 * 1024)
+    }
+
+    nonisolated static func readPhysFootprintMb(pid: Int32) -> UInt64? {
+        guard pid > 0 else { return nil }
+        var info = rusage_info_v4()
+        let rc = withUnsafeMutablePointer(to: &info) { ptr -> Int32 in
+            ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                proc_pid_rusage(pid, RUSAGE_INFO_V4, $0)
+            }
+        }
+        guard rc == 0 else { return nil }
+        return UInt64(info.ri_phys_footprint) / (1024 * 1024)
     }
 
     private nonisolated static func readProcessRssMb(pid: Int32) -> UInt64 {

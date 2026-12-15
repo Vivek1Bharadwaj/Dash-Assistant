@@ -333,6 +333,13 @@ async fn chat_completions(
     };
 
     if req.stream == Some(true) {
+        let active_provider = req
+            .provider
+            .clone()
+            .unwrap_or_else(|| settings.provider.clone());
+        if active_provider.eq_ignore_ascii_case("local") {
+            state.llama.mark_used().await;
+        }
         let (tx, rx) = mpsc::channel::<Result<String, std::convert::Infallible>>(64);
         let llama = state.llama.clone();
         let local_client = state.local_client.clone();
@@ -353,6 +360,9 @@ async fn chat_completions(
         .provider
         .clone()
         .unwrap_or_else(|| settings.provider.clone());
+    if active_provider.eq_ignore_ascii_case("local") {
+        state.llama.mark_used().await;
+    }
     match complete_chat(
         &req,
         &settings,

@@ -247,3 +247,67 @@ def test_upstream_error_surfaces_as_502_and_silent_proactive(tmp_path):
         )
         assert pro.status_code == 200
         assert pro.json()["should_speak"] is False
+
+
+def test_open_app_resolves_system_information_and_type_text_tool(tmp_path, monkeypatch):
+    from tools.app_launcher import open_app, resolve_app_bundle
+
+    resolved = resolve_app_bundle("System Information")
+    assert resolved and resolved.endswith("System Information.app")
+    alias_resolved = resolve_app_bundle("system info")
+    assert alias_resolved and alias_resolved.endswith("System Information.app")
+
+    launched_cmds = []
+
+    class FakeProc:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        launched_cmds.append(cmd)
+        return FakeProc()
+
+    monkeypatch.setattr("tools.app_launcher.subprocess.run", fake_run)
+    res = asyncio.run(open_app("System Information"))
+    assert res["ok"] is True
+    assert any("System Information.app" in part for part in launched_cmds[0])
+
+    typed_calls = []
+
+    async def fake_type_text(text: str, press_enter: bool = False):
+        typed_calls.append((text, press_enter))
+        return {"ok": True, "chars": len(text), "submitted": press_enter}
+
+    monkeypatch.setattr("main.type_text_into_active_field", fake_type_text)
+
+    class CaptureCore(FakeCoreClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.seen_system_prompts = []
+
+        async def chat_completion(self, **kwargs):
+            msgs = kwargs.get("messages") or []
+            if msgs and msgs[0].get("role") == "system":
+                self.seen_system_prompts.append(msgs[0]["content"])
+            return await super().chat_completion(**kwargs)
+
+    core = CaptureCore()
+    rt = BackendRuntime(rules=load_rules(), rag=RagMemoryStore(tmp_path / "rag.db"), core=core, ipc_token="tok")
+    app = create_app(rt)
+    with TestClient(app) as client:
+        exec_res = client.post(
+            "/tools/execute",
+            headers={"X-IPC-Token": "tok"},
+            json={"tool_name": "type_text", "args": {"text": "I'm vivek bharadwaj", "press_enter": False}},
+        )
+        assert exec_res.status_code == 200
+        assert exec_res.json()["decision"] == "ALLOW"
+        assert exec_res.json()["result"]["ok"] is True
+        assert typed_calls == [("I'm vivek bharadwaj", False)]
+
+        # Static system prompt prefix remains byte-identical across active_app switches (for KV cache hits).
+        r1 = client.post("/turn", headers={"X-IPC-Token": "tok"}, json={"text": "Hello", "active_app": "Safari"})
+        r2 = client.post("/turn", headers={"X-IPC-Token": "tok"}, json={"text": "Hi again", "active_app": "Notes"})
+        assert r1.status_code == 200 and r2.status_code == 200
+        assert core.seen_system_prompts[0] == core.seen_system_prompts[1]
