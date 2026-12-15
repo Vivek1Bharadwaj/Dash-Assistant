@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 
 @MainActor
-final class SpeechOutputManager {
+final class SpeechOutputManager: NSObject, AVAudioPlayerDelegate {
     private var sayProcess: Process?
     private var speechGeneration: UInt64 = 0
     private var currentStreamSession: UInt64 = 0
@@ -11,17 +11,29 @@ final class SpeechOutputManager {
     private var sentenceQueue: [String] = []
     private var safetyWorkItem: DispatchWorkItem?
     private var isCurrentlySpeaking = false
+
+    private var thinkingPlayer: AVAudioPlayer?
+    private var thinkingBuffers: [Data] = []
+    private var lastThinkingCueAt: TimeInterval = 0
+    private var lastThinkingVariant: Int = -1
+    private var echoGuardReported = false
+
     var preferredVoiceName: String = "Tara" {
         didSet { refreshVoiceStatus() }
     }
 
     var onSpeakingStateChanged: ((Bool) -> Void)?
+    var onEchoGuardChanged: ((Bool) -> Void)?
 
     private(set) var activeEnglishVoiceName: String = "Tara"
     private(set) var activeSpokenLowerText: String = ""
 
     var isSpeaking: Bool {
         isCurrentlySpeaking || (sayProcess?.isRunning == true)
+    }
+
+    var isPlayingThinkingCue: Bool {
+        thinkingPlayer?.isPlaying == true
     }
 
     func refreshVoiceStatus() {
@@ -93,10 +105,200 @@ final class SpeechOutputManager {
         safetyWorkItem?.cancel()
         safetyWorkItem = nil
         terminateSayProcessNonBlocking()
+        stopThinkingCue(notifyEcho: false)
         if isCurrentlySpeaking {
             isCurrentlySpeaking = false
             onSpeakingStateChanged?(false)
         }
+        notifyEchoGuardIfChanged()
+    }
+
+    /// Plays a gentle, humanized "hmmmm" vocalized hum ~45% of the time when thinking lasts >= 0.65s, staying silent otherwise.
+    func maybePlayThinkingCue(forceForTest: Bool = false) {
+        guard !isSpeaking, !isPlayingThinkingCue else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if !forceForTest {
+            guard now - lastThinkingCueAt >= 8.0 else { return }
+            guard Double.random(in: 0.0..<1.0) < 0.45 else { return }
+        }
+
+        if thinkingBuffers.isEmpty {
+            thinkingBuffers = [
+                Self.synthesizeThinkingHumWav(variant: 0),
+                Self.synthesizeThinkingHumWav(variant: 1),
+                Self.synthesizeThinkingHumWav(variant: 2),
+            ]
+        }
+        var nextIdx = Int.random(in: 0..<thinkingBuffers.count)
+        if thinkingBuffers.count > 1 && nextIdx == lastThinkingVariant {
+            nextIdx = (nextIdx + 1) % thinkingBuffers.count
+        }
+        lastThinkingVariant = nextIdx
+        lastThinkingCueAt = now
+
+        guard let player = try? AVAudioPlayer(data: thinkingBuffers[nextIdx]) else { return }
+        player.delegate = self
+        player.volume = 0.34
+        player.prepareToPlay()
+        if player.play() {
+            thinkingPlayer = player
+            notifyEchoGuardIfChanged()
+        }
+    }
+
+    func stopThinkingCue() {
+        stopThinkingCue(notifyEcho: true)
+    }
+
+    private func stopThinkingCue(notifyEcho: Bool) {
+        if let player = thinkingPlayer {
+            if player.isPlaying {
+                player.setVolume(0.0, fadeDuration: 0.08)
+                player.stop()
+            }
+            thinkingPlayer = nil
+        }
+        if notifyEcho {
+            notifyEchoGuardIfChanged()
+        }
+    }
+
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if self.thinkingPlayer === player {
+                self.thinkingPlayer = nil
+                self.notifyEchoGuardIfChanged()
+            }
+        }
+    }
+
+    private func notifyEchoGuardIfChanged() {
+        let active = isCurrentlySpeaking || isPlayingThinkingCue
+        if active != echoGuardReported {
+            echoGuardReported = active
+            onEchoGuardChanged?(active)
+        }
+    }
+
+    /// Synthesizes a closed-mouth nasal human "hmmmm" WAV buffer (soft breath onset, vocal-tract formants, natural pitch contour).
+    static func synthesizeThinkingHumWav(variant: Int) -> Data {
+        let sampleRate = 24000
+        let durationSec: Double
+        let basePitch: Double
+        let pitchRiseHz: Double
+        let pitchEndDropHz: Double
+        switch variant {
+        case 0:
+            durationSec = 0.72
+            basePitch = 148.0
+            pitchRiseHz = 7.0
+            pitchEndDropHz = 9.0
+        case 1:
+            durationSec = 1.08
+            basePitch = 136.0
+            pitchRiseHz = 5.0
+            pitchEndDropHz = 12.0
+        default:
+            durationSec = 0.88
+            basePitch = 142.0
+            pitchRiseHz = 10.0
+            pitchEndDropHz = 6.0
+        }
+
+        let count = Int(Double(sampleRate) * durationSec)
+        var pcm = [Int16](repeating: 0, count: count)
+
+        // Formant resonator state for warm closed-lips nasal [m] spectrum (F1 ~ 265 Hz, F2 ~ 960 Hz)
+        var y1a = 0.0, y2a = 0.0
+        var y1b = 0.0, y2b = 0.0
+        var breathLp = 0.0
+        var glottalPhase = 0.0
+        var seed: UInt64 = UInt64(0x9E37_79B9_7F4A_7C15 &+ UInt64(variant * 7919))
+
+        func nextNoise() -> Double {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            let norm = Double((seed >> 33) & 0xFFFF_FFFF) / Double(UInt32.max)
+            return norm * 2.0 - 1.0
+        }
+
+        let r1 = exp(-.pi * 65.0 / Double(sampleRate))
+        let w1 = 2.0 * .pi * 265.0 / Double(sampleRate)
+        let a1 = -2.0 * r1 * cos(w1)
+        let a2 = r1 * r1
+
+        let r2 = exp(-.pi * 120.0 / Double(sampleRate))
+        let w2 = 2.0 * .pi * 960.0 / Double(sampleRate)
+        let b1 = -2.0 * r2 * cos(w2)
+        let b2 = r2 * r2
+
+        for i in 0..<count {
+            let t = Double(i) / Double(sampleRate)
+            let progress = t / durationSec
+
+            // Natural thinking prosody: gentle rise in first ~35%, calm fall toward tail, soft vibrato
+            let arch = progress < 0.35
+                ? sin((progress / 0.35) * (.pi * 0.5)) * pitchRiseHz
+                : pitchRiseHz - ((progress - 0.35) / 0.65) * (pitchRiseHz + pitchEndDropHz)
+            let vibrato = sin(2.0 * .pi * 4.7 * t) * 1.4
+            let f0 = max(95.0, basePitch + arch + vibrato)
+
+            glottalPhase += f0 / Double(sampleRate)
+            if glottalPhase >= 1.0 { glottalPhase -= 1.0 }
+
+            // Soft glottal pulse harmonics (natural warmth without harsh saw buzz)
+            var source = 0.0
+            for k in 1...8 {
+                let amp = 1.0 / pow(Double(k), 1.35)
+                source += amp * sin(2.0 * .pi * Double(k) * glottalPhase)
+            }
+            source *= 0.42
+
+            // Initial soft aspirated [h] onset over the first ~140ms
+            let rawN = nextNoise()
+            breathLp = breathLp * 0.82 + rawN * 0.18
+            let breathEnv = exp(-t / 0.075) * 0.14
+
+            let res1 = source - a1 * y1a - a2 * y2a
+            y2a = y1a
+            y1a = res1
+
+            let res2 = source - b1 * y1b - b2 * y2b
+            y2b = y1b
+            y1b = res2
+
+            // Fade in smoothly (120ms) and taper cleanly (260ms)
+            let attack = min(1.0, t / 0.12)
+            let release = t > (durationSec - 0.26) ? max(0.0, (durationSec - t) / 0.26) : 1.0
+            let env = 0.5 - 0.5 * cos(.pi * min(attack, release))
+
+            let mixed = ((res1 * 0.11 + res2 * 0.03 + source * 0.12) * env) + (breathLp * breathEnv)
+            let sample = max(-0.92, min(0.92, tanh(mixed))) * 0.32
+            pcm[i] = Int16(sample * Double(Int16.max))
+        }
+
+        let dataSize = UInt32(pcm.count * 2)
+        var wav = Data(capacity: 44 + Int(dataSize))
+        func appendLE32(_ v: UInt32) { var le = v.littleEndian; wav.append(Data(bytes: &le, count: 4)) }
+        func appendLE16(_ v: UInt16) { var le = v.littleEndian; wav.append(Data(bytes: &le, count: 2)) }
+
+        wav.append("RIFF".data(using: .ascii)!)
+        appendLE32(36 + dataSize)
+        wav.append("WAVE".data(using: .ascii)!)
+        wav.append("fmt ".data(using: .ascii)!)
+        appendLE32(16)
+        appendLE16(1) // PCM
+        appendLE16(1) // mono
+        appendLE32(UInt32(sampleRate))
+        appendLE32(UInt32(sampleRate * 2))
+        appendLE16(2)
+        appendLE16(16)
+        wav.append("data".data(using: .ascii)!)
+        appendLE32(dataSize)
+        pcm.withUnsafeBufferPointer { buf in
+            wav.append(UnsafeBufferPointer(start: UnsafeRawPointer(buf.baseAddress!).assumingMemoryBound(to: UInt8.self), count: Int(dataSize)))
+        }
+        return wav
     }
 
     func verifyVoiceSynthesis() -> (voiceName: String, bytes: Int) {
@@ -169,11 +371,13 @@ final class SpeechOutputManager {
         }
 
         do {
+            stopThinkingCue(notifyEcho: false)
             try proc.run()
             sayProcess = proc
             if !isCurrentlySpeaking {
                 isCurrentlySpeaking = true
                 onSpeakingStateChanged?(true)
+                notifyEchoGuardIfChanged()
             }
             let writeHandle = inPipe.fileHandleForWriting
             let payload = Data(text.utf8)
@@ -199,6 +403,7 @@ final class SpeechOutputManager {
             isCurrentlySpeaking = false
             onSpeakingStateChanged?(false)
         }
+        notifyEchoGuardIfChanged()
     }
 
     private func armSafetyWatchdog(words: Int, session: UInt64) {

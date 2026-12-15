@@ -13,9 +13,6 @@ final class KnotPlacementModel: ObservableObject {
     @Published var knotOnRight: Bool = true
     @Published var cardsBelow: Bool = false
 
-    var onStartDrag: (() -> Void)?
-    var onDragToScreenPoint: ((NSPoint) -> Void)?
-    var onEndDrag: (() -> Void)?
     var onResetPosition: (() -> Void)?
 }
 
@@ -39,9 +36,6 @@ struct KnotOverlayView: View {
     @ObservedObject var state: DashAppState
     @ObservedObject var placement: KnotPlacementModel
     @FocusState private var promptFocused: Bool
-
-    @State private var dragStartMouse: NSPoint?
-    @State private var isDraggingKnot = false
 
     private var hasCards: Bool {
         state.showAskField || !state.bubbleText.isEmpty || state.showTour || state.pendingConfirmation != nil
@@ -117,8 +111,12 @@ struct KnotOverlayView: View {
     }
 
     private var floatingKnotLayout: some View {
-        let align: HorizontalAlignment = placement.knotOnRight ? .trailing : .leading
-        return VStack(alignment: align, spacing: 10) {
+        let hAlign: HorizontalAlignment = placement.knotOnRight ? .trailing : .leading
+        let frameAlign = Alignment(
+            horizontal: hAlign,
+            vertical: placement.cardsBelow ? .top : .bottom
+        )
+        return VStack(alignment: hAlign, spacing: 10) {
             if !placement.cardsBelow {
                 floatingCardsSection
             }
@@ -129,7 +127,11 @@ struct KnotOverlayView: View {
                 floatingCardsSection
             }
         }
-        .frame(width: hasCards ? 340 : 236, alignment: placement.knotOnRight ? .trailing : .leading)
+        .frame(
+            width: hasCards ? 340 : 236,
+            height: hasCards ? 444 : 126,
+            alignment: frameAlign
+        )
     }
 
     @ViewBuilder
@@ -217,64 +219,29 @@ struct KnotOverlayView: View {
             size: 126,
             islandMode: false
         )
-        .contentShape(Circle())
-        .gesture(
-            DragGesture(minimumDistance: 0, coordinateSpace: .global)
-                .onChanged { _ in
-                    let mouse = NSEvent.mouseLocation
-                    if dragStartMouse == nil {
-                        dragStartMouse = mouse
-                        placement.onStartDrag?()
+        .background(Circle().fill(Color.black.opacity(0.008)))
+        .overlay(
+            KnotDragHandle(
+                state: state,
+                placement: placement,
+                onTap: { handleKnotTap() },
+                onOpenAsk: {
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.78)) {
+                        state.showAskField = true
                     }
-                    guard let start = dragStartMouse else { return }
-                    let dist = hypot(mouse.x - start.x, mouse.y - start.y)
-                    if !isDraggingKnot && dist >= 4.0 {
-                        isDraggingKnot = true
-                    }
-                    if isDraggingKnot {
-                        placement.onDragToScreenPoint?(mouse)
-                    }
+                    promptFocused = true
+                    state.onFocusQuickAsk?()
                 }
-                .onEnded { _ in
-                    let wasDragging = isDraggingKnot
-                    dragStartMouse = nil
-                    isDraggingKnot = false
-                    if wasDragging {
-                        placement.onEndDrag?()
-                    } else {
-                        handleKnotTap()
-                    }
-                }
+            )
+            .clipShape(Circle())
         )
-        .contextMenu {
-            Button("Ask Dash...") {
-                state.showAskField = true
-                promptFocused = true
-                state.onFocusQuickAsk?()
-            }
-            Button("Open Dashboard") { state.onOpenSettingsWindow?() }
-            Button("Interactive Tour") { state.showTour.toggle() }
-            Divider()
-            Button("Reset Knot Position") {
-                placement.onResetPosition?()
-            }
-            Button(state.settings.islandMode ? "Floating Knot Mode" : "Top Island Mode") {
-                var next = state.settings
-                next.islandMode.toggle()
-                state.onSaveSettings?(next, nil, nil)
-            }
-            if !state.bubbleText.isEmpty {
-                Button("Clear Bubble") { state.bubbleText = "" }
-            }
-        }
     }
 
     private func handleKnotTap() {
         if state.knotState == .speaking {
             state.onInterruptSpeech?()
-        } else {
-            toggleAskField()
         }
+        // Only the explicit Chat button opens the Quick Ask box; tapping or dragging the Knot never auto-opens chat.
     }
 
     private func toggleAskField() {
@@ -506,7 +473,36 @@ final class KnotOverlayWindow: NSPanel {
         contentView = hosting
 
         observeStateForReposition()
+        NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.reposition()
+            }
+            .store(in: &cancellables)
         reposition()
+    }
+
+    func beginKnotDrag(startMouse: NSPoint) {
+        dragStartMouse = startMouse
+        dragStartCenter = customKnotCenter ?? currentKnotCenterFromFrame()
+    }
+
+    func dragKnot(to mouse: NSPoint) {
+        guard let startMouse = dragStartMouse, let startCenter = dragStartCenter else { return }
+        let raw = NSPoint(
+            x: startCenter.x + (mouse.x - startMouse.x),
+            y: startCenter.y + (mouse.y - startMouse.y)
+        )
+        customKnotCenter = clampKnotCenterToScreens(raw)
+        reposition()
+    }
+
+    func endKnotDrag(didDrag: Bool) {
+        dragStartMouse = nil
+        dragStartCenter = nil
+        if didDrag, let center = customKnotCenter {
+            saveKnotCenter(center)
+        }
     }
 
     private func loadSavedKnotCenter() {
@@ -534,29 +530,6 @@ final class KnotOverlayWindow: NSPanel {
     }
 
     private func wirePlacementCallbacks() {
-        placement.onStartDrag = { [weak self] in
-            guard let self else { return }
-            self.dragStartMouse = NSEvent.mouseLocation
-            self.dragStartCenter = self.customKnotCenter ?? self.currentKnotCenterFromFrame()
-        }
-        placement.onDragToScreenPoint = { [weak self] mouse in
-            guard let self, let startMouse = self.dragStartMouse, let startCenter = self.dragStartCenter else { return }
-            let raw = NSPoint(
-                x: startCenter.x + (mouse.x - startMouse.x),
-                y: startCenter.y + (mouse.y - startMouse.y)
-            )
-            let clamped = self.clampKnotCenterToScreens(raw)
-            self.customKnotCenter = clamped
-            self.reposition()
-        }
-        placement.onEndDrag = { [weak self] in
-            guard let self else { return }
-            self.dragStartMouse = nil
-            self.dragStartCenter = nil
-            if let center = self.customKnotCenter {
-                self.saveKnotCenter(center)
-            }
-        }
         placement.onResetPosition = { [weak self] in
             guard let self else { return }
             self.clearSavedKnotCenter()
@@ -597,7 +570,7 @@ final class KnotOverlayWindow: NSPanel {
     private func clampKnotCenterToScreens(_ point: NSPoint) -> NSPoint {
         guard let screen = screenForPoint(point) else { return point }
         let vf = screen.visibleFrame
-        let margin: CGFloat = 68
+        let margin: CGFloat = 48
         let minX = vf.minX + margin
         let maxX = max(minX, vf.maxX - margin)
         let minY = vf.minY + margin
@@ -673,4 +646,128 @@ final class KnotOverlayWindow: NSPanel {
         reposition()
         orderFrontRegardless()
     }
+}
+
+private struct KnotDragHandle: NSViewRepresentable {
+    let state: DashAppState
+    let placement: KnotPlacementModel
+    let onTap: () -> Void
+    let onOpenAsk: () -> Void
+
+    func makeNSView(context: Context) -> KnotDragHandleNSView {
+        let view = KnotDragHandleNSView()
+        view.state = state
+        view.placement = placement
+        view.onTap = onTap
+        view.onOpenAsk = onOpenAsk
+        return view
+    }
+
+    func updateNSView(_ nsView: KnotDragHandleNSView, context: Context) {
+        nsView.state = state
+        nsView.placement = placement
+        nsView.onTap = onTap
+        nsView.onOpenAsk = onOpenAsk
+    }
+}
+
+@MainActor
+private final class KnotDragHandleNSView: NSView {
+    weak var state: DashAppState?
+    weak var placement: KnotPlacementModel?
+    var onTap: (() -> Void)?
+    var onOpenAsk: (() -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        // WindowServer passes clicks through pixels below alpha ~0.004; 0.008 keeps the full knot circle draggable.
+        layer?.backgroundColor = NSColor(white: 0, alpha: 0.008).cgColor
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let panel = window as? KnotOverlayWindow else {
+            super.mouseDown(with: event)
+            return
+        }
+        let startMouse = NSEvent.mouseLocation
+        panel.beginKnotDrag(startMouse: startMouse)
+        var dragged = false
+
+        while let tracked = NSApp.nextEvent(
+            matching: [.leftMouseDragged, .leftMouseUp],
+            until: .distantFuture,
+            inMode: .eventTracking,
+            dequeue: true
+        ) {
+            let current = NSEvent.mouseLocation
+            if tracked.type == .leftMouseDragged {
+                if !dragged && hypot(current.x - startMouse.x, current.y - startMouse.y) >= 4.0 {
+                    dragged = true
+                }
+                if dragged {
+                    panel.dragKnot(to: current)
+                }
+            } else if tracked.type == .leftMouseUp {
+                break
+            }
+        }
+
+        panel.endKnotDrag(didDrag: dragged)
+        if !dragged {
+            onTap?()
+        }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = NSMenu()
+        let askItem = NSMenuItem(title: "Ask Dash...", action: #selector(menuAsk), keyEquivalent: "")
+        askItem.target = self
+        menu.addItem(askItem)
+
+        let dashItem = NSMenuItem(title: "Open Dashboard", action: #selector(menuDashboard), keyEquivalent: "")
+        dashItem.target = self
+        menu.addItem(dashItem)
+
+        let tourItem = NSMenuItem(title: "Interactive Tour", action: #selector(menuTour), keyEquivalent: "")
+        tourItem.target = self
+        menu.addItem(tourItem)
+
+        menu.addItem(.separator())
+
+        let resetItem = NSMenuItem(title: "Reset Knot Position", action: #selector(menuResetPosition), keyEquivalent: "")
+        resetItem.target = self
+        menu.addItem(resetItem)
+
+        let islandTitle = (state?.settings.islandMode == true) ? "Floating Knot Mode" : "Top Island Mode"
+        let islandItem = NSMenuItem(title: islandTitle, action: #selector(menuToggleIsland), keyEquivalent: "")
+        islandItem.target = self
+        menu.addItem(islandItem)
+
+        if let bubble = state?.bubbleText, !bubble.isEmpty {
+            let clearItem = NSMenuItem(title: "Clear Bubble", action: #selector(menuClearBubble), keyEquivalent: "")
+            clearItem.target = self
+            menu.addItem(clearItem)
+        }
+        return menu
+    }
+
+    @objc private func menuAsk() { onOpenAsk?() }
+    @objc private func menuDashboard() { state?.onOpenSettingsWindow?() }
+    @objc private func menuTour() { state?.showTour.toggle() }
+    @objc private func menuResetPosition() { placement?.onResetPosition?() }
+    @objc private func menuToggleIsland() {
+        guard var next = state?.settings else { return }
+        next.islandMode.toggle()
+        state?.onSaveSettings?(next, nil, nil)
+    }
+    @objc private func menuClearBubble() { state?.bubbleText = "" }
 }

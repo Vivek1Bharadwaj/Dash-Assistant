@@ -8,8 +8,6 @@ enum PillMode: Equatable {
     case hover
     case pushToTalk
     case handsFree
-    case listening
-    case speaking
     case error
 }
 
@@ -38,6 +36,7 @@ private enum PillTokens {
 final class PillViewModel: ObservableObject {
     @Published var mode: PillMode = .idle
     @Published var audioLevel: Float = 0.0
+    @Published var animateRightOptionDictation: Bool = false
     @Published var alwaysAliveActive: Bool = true
     @Published var shakePhase: CGFloat = 0.0
     @Published var proactiveNudge: ProactiveDecision?
@@ -116,14 +115,20 @@ final class PillViewModel: ObservableObject {
         switch mode {
         case .pushToTalk, .handsFree, .error:
             return
-        case .idle, .hover, .listening, .speaking:
-            withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
-                mode = .idle
+        case .idle, .hover:
+            animateRightOptionDictation = false
+            audioLevel = 0.0
+            if mode != .idle {
+                withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                    mode = .idle
+                }
             }
         }
     }
 
     func finishDictationToIdle() {
+        animateRightOptionDictation = false
+        audioLevel = 0.0
         guard mode != .error else { return }
         withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
             mode = .idle
@@ -272,10 +277,6 @@ private struct ObsidianWaveformView: View {
         switch mode {
         case .pushToTalk, .handsFree:
             energyBase = min(1.0, max(0.14, CGFloat(audioLevel) * 1.45))
-        case .listening:
-            energyBase = max(0.55, min(1.0, 0.55 + CGFloat(audioLevel) * 0.65))
-        case .speaking:
-            energyBase = 0.72
         default:
             energyBase = 0.14
         }
@@ -318,7 +319,7 @@ private struct FloatingPillRootView: View {
         VStack(spacing: 6) {
             Spacer(minLength: 0)
 
-            if let nudge = vm.proactiveNudge, vm.mode == .idle || vm.mode == .speaking {
+            if let nudge = vm.proactiveNudge, vm.mode == .idle {
                 proactiveNudgeCard(nudge)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
@@ -330,7 +331,7 @@ private struct FloatingPillRootView: View {
                 case .hover:
                     hoverGroup
                         .padding(.bottom, 10)
-                case .pushToTalk, .listening, .speaking:
+                case .pushToTalk:
                     compactActiveCapsule(isError: false)
                         .padding(.bottom, 10)
                 case .error:
@@ -564,7 +565,12 @@ private struct FloatingPillRootView: View {
                 }
             }
 
-            ObsidianWaveformView(mode: .handsFree, audioLevel: vm.audioLevel)
+            if vm.animateRightOptionDictation {
+                ObsidianWaveformView(mode: .handsFree, audioLevel: vm.audioLevel)
+            } else {
+                MicVectorIcon()
+                    .frame(width: 47, height: 16)
+            }
 
             Button {
                 vm.onConfirmHandsFreeDictation?()
@@ -711,14 +717,14 @@ final class FloatingPillPanel: NSPanel {
             baseSize = NSSize(width: 72, height: 28)
         case .hover:
             baseSize = NSSize(width: 192, height: 92)
-        case .pushToTalk, .listening, .speaking, .error:
+        case .pushToTalk, .error:
             baseSize = NSSize(width: 116, height: 56)
         case .handsFree:
             baseSize = NSSize(width: 150, height: 56)
         }
 
         let targetSize: NSSize
-        if viewModel.proactiveNudge != nil && (mode == .idle || mode == .speaking) {
+        if viewModel.proactiveNudge != nil && mode == .idle {
             targetSize = NSSize(width: max(baseSize.width, 336), height: baseSize.height + 54)
         } else {
             targetSize = baseSize
