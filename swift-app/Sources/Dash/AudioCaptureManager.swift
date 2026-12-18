@@ -163,6 +163,7 @@ private actor WhisperWorker {
 private final class AudioDSPStorage: @unchecked Sendable {
     struct ChunkAction {
         var readySegment: [Float]?
+        var readyVadStats: VADAnalysis?
         var capturedDuringTTS = false
         var notifyListeningState: Bool?
         var levelToPublish: Float?
@@ -188,6 +189,9 @@ private final class AudioDSPStorage: @unchecked Sendable {
     private var assistantNoiseFloor: Float = 0.003
     private var assistantSpeechStarted = false
     private var assistantSpeechFrames = 0
+    private var assistantVadSpeechChunks = 0
+    private var assistantVadTotalChunks = 0
+    private var assistantVadMaxRms: Float = 0
     private var assistantSpeechSamples: [Float] = []
     private var assistantSilenceDuration: TimeInterval = 0
     private var liveVadRemainder: [Float] = []
@@ -215,10 +219,28 @@ private final class AudioDSPStorage: @unchecked Sendable {
         }
     }
 
+    private func finalizeSegmentOnQueue(_ action: inout ChunkAction) {
+        let total = max(1, assistantVadTotalChunks)
+        let minFrames = max(2, Int(ceil(Double(vadMinSpeechMs) / 36.0)))
+        action.readyVadStats = VADAnalysis(
+            activeSpeechMs: assistantVadSpeechChunks * 36,
+            speechFrameRatio: Float(assistantVadSpeechChunks) / Float(total),
+            maxRms: assistantVadMaxRms,
+            passed: assistantVadSpeechChunks >= minFrames && assistantVadMaxRms >= 0.0018
+        )
+        action.readySegment = assistantSpeechSamples
+        resetAssistantBuffersLocked()
+        action.notifyListeningState = false
+        action.levelToPublish = 0.0
+    }
+
     func resetAssistantBuffersLocked() {
         assistantPreRoll.removeAll(keepingCapacity: true)
         assistantSpeechStarted = false
         assistantSpeechFrames = 0
+        assistantVadSpeechChunks = 0
+        assistantVadTotalChunks = 0
+        assistantVadMaxRms = 0
         assistantSpeechSamples.removeAll(keepingCapacity: true)
         assistantSilenceDuration = 0
         liveVadRemainder.removeAll(keepingCapacity: true)
@@ -405,23 +427,23 @@ private final class AudioDSPStorage: @unchecked Sendable {
                             if assistantSpeechStarted {
                                 assistantSilenceDuration = 0
                                 assistantSpeechSamples.append(contentsOf: frame)
+                                assistantVadTotalChunks += 1
+                                if frameHasSpeech { assistantVadSpeechChunks += 1 }
+                                if frameRms > assistantVadMaxRms { assistantVadMaxRms = frameRms }
                                 action.levelToPublish = min(1.0, frameRms * 20.0)
                                 if assistantSpeechSamples.count >= maxBufferSamples {
-                                    action.readySegment = assistantSpeechSamples
-                                    resetAssistantBuffersLocked()
-                                    action.notifyListeningState = false
-                                    action.levelToPublish = 0.0
+                                    finalizeSegmentOnQueue(&action)
                                 }
                             }
                         } else if assistantSpeechStarted {
                             assistantSilenceDuration += frameDuration
                             assistantSpeechSamples.append(contentsOf: frame)
+                            assistantVadTotalChunks += 1
+                            if frameHasSpeech { assistantVadSpeechChunks += 1 }
+                            if frameRms > assistantVadMaxRms { assistantVadMaxRms = frameRms }
                             action.levelToPublish = min(1.0, frameRms * 20.0)
                             if assistantSilenceDuration >= silenceCutoff {
-                                action.readySegment = assistantSpeechSamples
-                                resetAssistantBuffersLocked()
-                                action.notifyListeningState = false
-                                action.levelToPublish = 0.0
+                                finalizeSegmentOnQueue(&action)
                             }
                         } else {
                             assistantSpeechFrames = 0
@@ -461,6 +483,7 @@ final class AudioCaptureManager {
     var activeSpokenTextProvider: (() -> String)?
     var onAudioLevel: ((Float) -> Void)?
     var onAssistantUserSpeakingChanged: ((Bool) -> Void)?
+    var onAssistantSpeechCommitted: (() -> Void)?
     var onWakeInterruptDetected: ((String) -> Void)?
     var onAssistantUtteranceDiscarded: (() -> Void)?
     var onDebugLog: ((String) -> Void)?
@@ -742,7 +765,7 @@ final class AudioCaptureManager {
         }
     }
 
-    private func startAssistantTranscribeTask(_ segment: [Float], capturedDuringTTS: Bool) {
+    private func startAssistantTranscribeTask(_ segment: [Float], capturedDuringTTS: Bool, precomputedVAD: VADAnalysis? = nil) {
         assistantTranscribeTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
@@ -754,7 +777,11 @@ final class AudioCaptureManager {
                 }
             }
             do {
-                let vadAnalysis = await self.analyzeSpeechWithVADAsync(segment)
+                let vadAnalysis = if let precomputed = precomputedVAD {
+                    precomputed
+                } else {
+                    await self.analyzeSpeechWithVADAsync(segment)
+                }
                 if !vadAnalysis.passed {
                     if !capturedDuringTTS {
                         self.onAssistantUtteranceDiscarded?()
@@ -836,7 +863,7 @@ final class AudioCaptureManager {
             temperature: 0.0,
             temperatureFallbackCount: 1,
             usePrefillPrompt: true,
-            usePrefillCache: false,
+            usePrefillCache: true,
             detectLanguage: false,
             skipSpecialTokens: true,
             withoutTimestamps: true,
@@ -1068,6 +1095,12 @@ final class AudioCaptureManager {
                         guard let self else { return }
                         if let speaking = action.notifyListeningState {
                             self.onAssistantUserSpeakingChanged?(speaking)
+                            if speaking {
+                                let worker = self.whisperWorker
+                                Task.detached(priority: .userInitiated) {
+                                    _ = try? await worker.ensureLoaded()
+                                }
+                            }
                         }
                         if let lvl = action.levelToPublish {
                             self.onAudioLevel?(lvl)
@@ -1081,7 +1114,10 @@ final class AudioCaptureManager {
                                 }
                                 return
                             }
-                            self.startAssistantTranscribeTask(segment, capturedDuringTTS: action.capturedDuringTTS)
+                            if !action.capturedDuringTTS {
+                                self.onAssistantSpeechCommitted?()
+                            }
+                            self.startAssistantTranscribeTask(segment, capturedDuringTTS: action.capturedDuringTTS, precomputedVAD: action.readyVadStats)
                         }
                     }
                 }

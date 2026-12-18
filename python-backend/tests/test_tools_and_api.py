@@ -493,3 +493,52 @@ def test_native_ocr_unix_socket_ipc_roundtrip(monkeypatch):
         finally:
             srv.close()
             t.join(timeout=2)
+
+
+def test_turn_stream_tool_pruning_and_empty_rag_fast_path(tmp_path):
+    import json
+    from main import _turn_needs_tools
+
+    assert _turn_needs_tools("What is recursion?", "ask") is False
+    assert _turn_needs_tools("Open Safari and read my Desktop folder", "ask") is True
+    assert _turn_needs_tools("Show me what is next", "guide") is True
+
+    rag = RagMemoryStore(tmp_path / "rag.db")
+    embed_calls = 0
+    orig_embed = rag.embedder.embed
+
+    def wrapped_embed(text: str):
+        nonlocal embed_calls
+        embed_calls += 1
+        return orig_embed(text)
+
+    rag.embedder.embed = wrapped_embed
+    assert rag.search("How are things going?") == []
+    assert embed_calls == 0
+
+    class StreamingFakeCore(FakeCoreClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.seen_tools = []
+
+        async def stream_chat_completion(self, **kwargs):
+            self.seen_tools.append(kwargs.get("tools"))
+            for tok in ["<think>skip</think>", "Hello ", "there. ", "Ready now."]:
+                yield {"model": "local", "choices": [{"index": 0, "delta": {"content": tok}}]}
+
+    core = StreamingFakeCore()
+    rt = BackendRuntime(rules=load_rules(), rag=rag, core=core, ipc_token="tok")
+    with TestClient(create_app(rt)) as client:
+        resp = client.post(
+            "/turn/stream",
+            headers={"X-IPC-Token": "tok"},
+            json={"text": "What is the speed of light?", "spoken_output": True},
+        )
+        assert resp.status_code == 200
+        events = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
+        deltas = "".join(e["text"] for e in events if e["type"] == "delta")
+        assert deltas == "Hello there. Ready now."
+        done = next(e["payload"] for e in events if e["type"] == "done")
+        assert done["reply"] == "Hello there. Ready now."
+        assert core.seen_tools == [None]
+    rag.close()

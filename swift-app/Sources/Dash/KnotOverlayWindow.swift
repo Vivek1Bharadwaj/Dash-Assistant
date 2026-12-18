@@ -197,12 +197,12 @@ struct KnotOverlayView: View {
                         state.onEnsureModel?()
                     }
                 }) {
-                    Image(systemName: isModelRunning ? "memorychip.fill" : "bolt.circle")
-                        .font(.system(size: 14))
-                        .foregroundColor(isModelRunning ? Color(red: 0.45, green: 0.87, blue: 0.66) : .white.opacity(0.85))
+                    KnotLightningCircleIcon(isLoaded: isModelRunning)
+                        .frame(width: 15, height: 15)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(isModelRunning ? "Unload Model RAM" : "Wake Up Local Server")
+                .help(isModelRunning ? "Unload Model RAM (Loaded)" : "Wake Up Local Server (Unloaded)")
 
                 Button(action: { state.onOpenSettingsWindow?() }) {
                     Image(systemName: "macwindow")
@@ -983,4 +983,58 @@ private final class KnotDragHandleNSView: NSView {
         state?.onSaveSettings?(next, nil, nil)
     }
     @objc private func menuClearBubble() { state?.bubbleText = "" }
+}
+
+struct KnotLightningCircleShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let s = min(rect.width, rect.height)
+        guard s > 0 else { return Path() }
+        let ox = rect.midX - s * 0.5
+        let oy = rect.midY - s * 0.5
+        let pt: (CGFloat, CGFloat) -> CGPoint = { CGPoint(x: ox + $0 * s, y: oy + $1 * s) }
+        let center = pt(0.5, 0.5)
+        let radius = s * 0.415
+
+        var ring = Path()
+        ring.addArc(center: center, radius: radius, startAngle: .degrees(-87), endAngle: .degrees(-237), clockwise: true)
+        let rightStart = CGFloat(-51.0 * Double.pi / 180.0)
+        ring.move(to: CGPoint(x: center.x + radius * cos(rightStart), y: center.y + radius * sin(rightStart)))
+        ring.addArc(center: center, radius: radius, startAngle: .degrees(-51), endAngle: .degrees(93), clockwise: false)
+
+        var combined = ring.strokedPath(StrokeStyle(lineWidth: s * 0.108, lineCap: .butt))
+
+        var bolt = Path()
+        bolt.move(to: pt(0.624, 0.008))
+        bolt.addLine(to: pt(0.678, 0.028))
+        bolt.addLine(to: pt(0.542, 0.436))
+        bolt.addLine(to: pt(0.720, 0.436))
+        bolt.addLine(to: pt(0.388, 0.992))
+        bolt.addLine(to: pt(0.334, 0.974))
+        bolt.addLine(to: pt(0.464, 0.564))
+        bolt.addLine(to: pt(0.280, 0.564))
+        bolt.closeSubpath()
+        combined.addPath(bolt)
+        return combined
+    }
+}
+
+private struct KnotLightningCircleIcon: View {
+    let isLoaded: Bool
+
+    private static let loadedGradient = LinearGradient(
+        colors: [Color(red: 0.36, green: 0.72, blue: 1.0), Color(red: 0.67, green: 0.44, blue: 1.0)],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
+
+    var body: some View {
+        if isLoaded {
+            KnotLightningCircleShape()
+                .fill(Self.loadedGradient)
+                .shadow(color: Color(red: 0.48, green: 0.54, blue: 1.0).opacity(0.9), radius: 5, x: 0, y: 0)
+        } else {
+            KnotLightningCircleShape()
+                .fill(Color.white.opacity(0.75))
+        }
+    }
 }

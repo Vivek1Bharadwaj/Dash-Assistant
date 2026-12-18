@@ -206,6 +206,9 @@ class RagMemoryStore:
         q = (query or "").strip()
         if not q:
             return []
+        with self._lock:
+            if not self._conn.execute("SELECT 1 FROM memory_chunks LIMIT 1").fetchone():
+                return []
         q_vec = self.embedder.embed(q)
         rows: list[dict[str, Any]] = []
 

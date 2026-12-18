@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import os
 import ssl
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -102,3 +104,49 @@ class RustCoreClient:
         if json_mode:
             body["json_mode"] = True
         return await self.post("/v1/chat/completions", body)
+
+    async def stream_chat_completion(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        provider: str | None = None,
+        model: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        max_tokens: int = 420,
+        temperature: float = 0.3,
+        image_data_url: str | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        body: dict[str, Any] = {
+            "messages": messages,
+            "stream": True,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+        }
+        if provider:
+            body["provider"] = provider
+        if model:
+            body["model"] = model
+        if tools:
+            body["tools"] = tools
+        if image_data_url:
+            body["image_data_url"] = image_data_url
+        c = await self.client()
+        async with c.stream("POST", "/v1/chat/completions", json=body) as resp:
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                s = line.strip()
+                if not s.startswith("data:"):
+                    continue
+                data = s[5:].strip()
+                if not data or data == "[DONE]":
+                    break
+                chunk = json.loads(data)
+                if isinstance(chunk, dict) and chunk.get("error"):
+                    err_obj = chunk["error"]
+                    err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                    raise httpx.HTTPStatusError(
+                        err_msg or "Upstream error",
+                        request=resp.request,
+                        response=httpx.Response(502, json=chunk, request=resp.request),
+                    )
+                yield chunk

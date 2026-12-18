@@ -290,6 +290,54 @@ final class CoreClient {
         return (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
 
+    func runTurnStream(
+        text: String,
+        mode: String,
+        spokenOutput: Bool,
+        activeApp: String,
+        history: [[String: String]] = [],
+        onDelta: @escaping @Sendable (String) async -> Void
+    ) async throws -> [String: Any] {
+        let payload: [String: Any] = [
+            "text": text,
+            "mode": mode,
+            "spoken_output": spokenOutput,
+            "active_app": activeApp,
+            "history": history,
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let req = makeRequest(port: pythonPort, path: "/turn/stream", method: "POST", body: body)
+        let (bytes, resp) = try await session().bytes(for: req)
+        guard let http = resp as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+        if http.statusCode >= 400 {
+            var errData = Data()
+            for try await b in bytes { errData.append(b) }
+            let msg = Self.extractErrorMessage(from: errData, statusCode: http.statusCode)
+            throw NSError(domain: "CoreClient", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+        var finalPayload: [String: Any] = [:]
+        for try await line in bytes.lines {
+            guard !line.isEmpty,
+                  let data = line.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let kind = obj["type"] as? String else {
+                continue
+            }
+            if kind == "delta", let chunk = obj["text"] as? String, !chunk.isEmpty {
+                await onDelta(chunk)
+            } else if kind == "error" {
+                let code = (obj["status_code"] as? Int) ?? 502
+                let detail = (obj["detail"] as? String) ?? "Turn failed"
+                throw NSError(domain: "CoreClient", code: code, userInfo: [NSLocalizedDescriptionKey: detail])
+            } else if kind == "done", let res = obj["payload"] as? [String: Any] {
+                finalPayload = res
+            }
+        }
+        return finalPayload
+    }
+
     func approveTool(token: String, approved: Bool, turnId: String, mode: String, spokenOutput: Bool) async throws -> [String: Any] {
         let payload: [String: Any] = [
             "approval_token": token,

@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,7 @@ from typing import Any
 import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from core_client import RustCoreClient, default_data_dir
@@ -344,6 +345,24 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 
 KNOWN_TOOL_NAMES = {t["function"]["name"] for t in TOOL_SCHEMAS}
 
+_TOOL_CUES_RE = re.compile(
+    r"(?:\b(?:open|launch|close|quit|type|enter|insert|paste|press|"
+    r"screen|see|look|capture|read|file|files|folder|folders|dir|directory|path|"
+    r"find|search|browse|web|google|internet|latest|recent|today|currently|"
+    r"news|weather|price|stock|score|remember|memory|memories|forget|note|notes|"
+    r"email|mail|message|messages|call|facetime|volume|mute|copy|"
+    r"clipboard|safari|terminal|system|settings|finder|app|application|window|"
+    r"visible|showing)\b|(?:dark|light)\s+mode|write\s+(?:in|into|to|on)\b|send\s+(?:a\s+)?text\b|"
+    r"who\s+won|what\s+happened|what(?:'s|s|\s+is)\s+on|https?://|www\.|~/|/)",
+    re.IGNORECASE,
+)
+
+
+def _turn_needs_tools(user_text: str, mode: str) -> bool:
+    if mode in {"guide", "hands"}:
+        return True
+    return bool(_TOOL_CUES_RE.search(user_text or ""))
+
 
 def _extract_inline_tool_calls(raw_text: str) -> list[dict[str, Any]]:
     """Recovers explicit <tool_call> or JSON function calls if local LLM put them in content instead of tool_calls."""
@@ -564,12 +583,13 @@ class BackendRuntime:
 
         return decision, out
 
-    async def run_turn(self, req: TurnRequest) -> dict[str, Any]:
+    async def _iter_turn_events(self, req: TurnRequest, *, stream_tokens: bool) -> AsyncIterator[dict[str, Any]]:
         t0 = time.monotonic()
         turn_id = req.turn_id or str(uuid.uuid4())
         user_text = (req.text or "").strip()
         if not user_text:
-            raise HTTPException(status_code=400, detail="Empty prompt.")
+            yield {"type": "error", "status_code": 400, "detail": "Empty prompt."}
+            return
 
         memories_text = ""
         if len(user_text.split()) >= 3 and req.mode in {"ask", "guide", "hands"}:
@@ -595,12 +615,14 @@ class BackendRuntime:
         final_user_content = f"[{turn_context}]\n\n{user_text}" if turn_context else user_text
         messages.append({"role": "user", "content": final_user_content})
 
+        active_tools = TOOL_SCHEMAS if _turn_needs_tools(user_text, req.mode) else None
         tool_events: list[dict[str, Any]] = []
         max_steps = 5
         final_reply = ""
         provider_used = req.provider or ""
         failed_call_counts: dict[str, int] = {}
         last_tool_error = ""
+        can_stream = stream_tokens and callable(getattr(self.core, "stream_chat_completion", None))
 
         try:
             for step in range(max_steps):
@@ -611,27 +633,92 @@ class BackendRuntime:
                         "role": "system",
                         "content": "Respond directly to the user in plain natural text only. Do NOT output JSON, XML, or <tool_call> syntax.",
                     })
+                step_tools = active_tools if not is_final_synthesis else None
                 try:
-                    completion = await self.core.chat_completion(
-                        messages=step_messages,
-                        provider=req.provider,
-                        model=req.model,
-                        tools=TOOL_SCHEMAS if not is_final_synthesis else None,
-                        max_tokens=380 if req.spoken_output else 1200,
-                        temperature=0.3,
-                        image_data_url=req.image_data_url if step == 0 else None,
-                    )
+                    if can_stream:
+                        raw_parts: list[str] = []
+                        tool_acc: dict[int, dict[str, Any]] = {}
+                        hold_buf = ""
+                        emitted_live = False
+                        suppress_live = False
+                        async for chunk in self.core.stream_chat_completion(
+                            messages=step_messages,
+                            provider=req.provider,
+                            model=req.model,
+                            tools=step_tools,
+                            max_tokens=380 if req.spoken_output else 1200,
+                            temperature=0.3,
+                            image_data_url=req.image_data_url if step == 0 else None,
+                        ):
+                            if not provider_used and chunk.get("model"):
+                                provider_used = str(chunk["model"])
+                            c0 = (chunk.get("choices") or [{}])[0]
+                            delta = c0.get("delta") or {}
+                            for tc in delta.get("tool_calls") or []:
+                                idx = int(tc.get("index", 0))
+                                entry = tool_acc.setdefault(idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                                if tc.get("id"):
+                                    entry["id"] = str(tc["id"])
+                                fn = tc.get("function") or {}
+                                if fn.get("name"):
+                                    entry["function"]["name"] += str(fn["name"])
+                                if fn.get("arguments"):
+                                    entry["function"]["arguments"] += str(fn["arguments"])
+                                suppress_live = True
+                            dt = delta.get("content")
+                            if isinstance(dt, str) and dt:
+                                raw_parts.append(dt)
+                                if not suppress_live:
+                                    hold_buf += dt
+                                    hold_buf = THINK_RE.sub("", hold_buf) if ("</think>" in hold_buf or not hold_buf.lstrip().startswith("<think")) else hold_buf
+                                    stripped_lead = hold_buf.lstrip()
+                                    if stripped_lead.startswith("<think") and "</think>" not in stripped_lead:
+                                        continue
+                                    if any(m in hold_buf for m in ("<tool_call", "<toolcall", "<function=", '{"name"', '{"tool_call')):
+                                        suppress_live = True
+                                        continue
+                                    if not emitted_live and (
+                                        (stripped_lead.startswith("<") and len(stripped_lead) < 16)
+                                        or (stripped_lead.startswith("{") and len(stripped_lead) < 24)
+                                        or (stripped_lead.startswith("[") and len(stripped_lead) < 24)
+                                    ):
+                                        continue
+                                    if hold_buf:
+                                        out_chunk = re.sub(r"[`*_#>]+", "", hold_buf) if req.spoken_output else hold_buf
+                                        hold_buf = ""
+                                        if out_chunk:
+                                            emitted_live = True
+                                            yield {"type": "delta", "text": out_chunk}
+                        raw_content = "".join(raw_parts)
+                        tool_calls = [tool_acc[k] for k in sorted(tool_acc)]
+                        if not tool_calls and not is_final_synthesis:
+                            tool_calls = _extract_inline_tool_calls(raw_content)
+                        if not tool_calls and not suppress_live and hold_buf and not emitted_live:
+                            cleaned_tail = clean_spoken_reply(hold_buf) if req.spoken_output else strip_think(hold_buf)
+                            if cleaned_tail:
+                                yield {"type": "delta", "text": cleaned_tail}
+                    else:
+                        completion = await self.core.chat_completion(
+                            messages=step_messages,
+                            provider=req.provider,
+                            model=req.model,
+                            tools=step_tools,
+                            max_tokens=380 if req.spoken_output else 1200,
+                            temperature=0.3,
+                            image_data_url=req.image_data_url if step == 0 else None,
+                        )
+                        provider_used = str(completion.get("model") or provider_used or "local")
+                        choice = (completion.get("choices") or [{}])[0]
+                        msg = choice.get("message") or {}
+                        raw_content = str(msg.get("content") or "")
+                        tool_calls = msg.get("tool_calls") or []
+                        if not tool_calls and not is_final_synthesis:
+                            tool_calls = _extract_inline_tool_calls(raw_content)
                 except (httpx.HTTPStatusError, httpx.RequestError) as exc:
-                    raise HTTPException(status_code=502, detail=_extract_upstream_error(exc)) from exc
-                provider_used = str(completion.get("model") or provider_used or "local")
-                choice = (completion.get("choices") or [{}])[0]
-                msg = choice.get("message") or {}
-                raw_content = str(msg.get("content") or "")
-                tool_calls = msg.get("tool_calls") or []
+                    yield {"type": "error", "status_code": 502, "detail": _extract_upstream_error(exc)}
+                    return
 
-                if not tool_calls and not is_final_synthesis:
-                    tool_calls = _extract_inline_tool_calls(raw_content)
-
+                provider_used = provider_used or "local"
                 if not tool_calls:
                     raw_reply = raw_content.strip()
                     cleaned = clean_spoken_reply(raw_reply) if req.spoken_output else strip_think(raw_reply)
@@ -674,15 +761,19 @@ class BackendRuntime:
                             tool_name,
                             time.time() + self.gate.approval_ttl_sec,
                         )
-                        return {
-                            "status": "needs_confirmation",
-                            "turn_id": turn_id,
-                            "approval_token": decision.approval_token,
-                            "tool_name": tool_name,
-                            "tier": decision.tier,
-                            "summary": decision.summary,
-                            "reason": decision.reason,
+                        yield {
+                            "type": "result",
+                            "data": {
+                                "status": "needs_confirmation",
+                                "turn_id": turn_id,
+                                "approval_token": decision.approval_token,
+                                "tool_name": tool_name,
+                                "tier": decision.tier,
+                                "summary": decision.summary,
+                                "reason": decision.reason,
+                            },
                         }
+                        return
 
                     tool_payload: dict[str, Any] | Any = {"error": decision.reason} if decision.decision == "BLOCK" else out
                     if isinstance(tool_payload, dict) and tool_payload.get("error"):
@@ -727,16 +818,38 @@ class BackendRuntime:
             except Exception:
                 pass
 
-            return {
-                "status": "ok",
-                "turn_id": turn_id,
-                "reply": final_reply,
-                "provider": provider_used,
-                "tool_events": tool_events,
-                "duration_ms": int((time.monotonic() - t0) * 1000),
+            yield {
+                "type": "result",
+                "data": {
+                    "status": "ok",
+                    "turn_id": turn_id,
+                    "reply": final_reply,
+                    "provider": provider_used,
+                    "tool_events": tool_events,
+                    "duration_ms": int((time.monotonic() - t0) * 1000),
+                },
             }
         finally:
             self.gate.clear_turn(turn_id)
+
+    async def run_turn(self, req: TurnRequest) -> dict[str, Any]:
+        async for ev in self._iter_turn_events(req, stream_tokens=False):
+            if ev["type"] == "error":
+                raise HTTPException(status_code=int(ev["status_code"]), detail=str(ev["detail"]))
+            if ev["type"] == "result":
+                return ev["data"]
+        raise HTTPException(status_code=500, detail="Turn completed without result.")
+
+    async def stream_turn(self, req: TurnRequest) -> AsyncIterator[str]:
+        async for ev in self._iter_turn_events(req, stream_tokens=True):
+            if ev["type"] == "error":
+                yield json.dumps({"type": "error", "status_code": ev["status_code"], "detail": ev["detail"]}) + "\n"
+                return
+            if ev["type"] == "delta":
+                yield json.dumps({"type": "delta", "text": ev["text"]}) + "\n"
+            elif ev["type"] == "result":
+                yield json.dumps({"type": "done", "payload": ev["data"]}) + "\n"
+                return
 
 
 def create_app(runtime: BackendRuntime | None = None) -> FastAPI:
@@ -772,6 +885,10 @@ def create_app(runtime: BackendRuntime | None = None) -> FastAPI:
     @app.post("/turn")
     async def post_turn(req: TurnRequest):
         return await rt.run_turn(req)
+
+    @app.post("/turn/stream")
+    async def post_turn_stream(req: TurnRequest):
+        return StreamingResponse(rt.stream_turn(req), media_type="application/x-ndjson")
 
     @app.post("/tools/execute")
     async def post_tool_execute(req: DirectToolRequest):

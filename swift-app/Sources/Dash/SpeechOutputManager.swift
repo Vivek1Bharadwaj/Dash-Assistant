@@ -385,4 +385,42 @@ final class SpeechOutputManager: NSObject, AVAudioPlayerDelegate {
         }
         return clean
     }
+
+    nonisolated static func popSpeakableClauses(from buffer: inout String, flush: Bool = false) -> [String] {
+        if flush {
+            let tail = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+            buffer = ""
+            return tail.isEmpty ? [] : [tail]
+        }
+        var clauses: [String] = []
+        while true {
+            var splitEnd: String.Index?
+            var idx = buffer.startIndex
+            while idx < buffer.endIndex {
+                let ch = buffer[idx]
+                let nextIdx = buffer.index(after: idx)
+                let dist = buffer.distance(from: buffer.startIndex, to: idx)
+                let atEndOrSpace = nextIdx == buffer.endIndex || buffer[nextIdx].isWhitespace
+                if (ch == "." || ch == "!" || ch == "?" || ch == "\n") && atEndOrSpace && dist >= 8 {
+                    splitEnd = nextIdx
+                    break
+                }
+                if (ch == "," || ch == ";" || ch == ":") && atEndOrSpace && dist >= 42 {
+                    let prefix = buffer[..<nextIdx]
+                    if prefix.split(whereSeparator: \.isWhitespace).count >= 6 {
+                        splitEnd = nextIdx
+                        break
+                    }
+                }
+                idx = nextIdx
+            }
+            guard let cut = splitEnd else { break }
+            let raw = String(buffer[..<cut]).trimmingCharacters(in: .whitespacesAndNewlines)
+            buffer = String(buffer[cut...]).replacingOccurrences(of: "^[ \\t]+", with: "", options: .regularExpression)
+            if !raw.isEmpty {
+                clauses.append(raw)
+            }
+        }
+        return clauses
+    }
 }

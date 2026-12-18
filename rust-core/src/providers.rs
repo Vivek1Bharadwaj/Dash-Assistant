@@ -401,7 +401,20 @@ pub async fn stream_chat_sse(
         return;
     }
 
-    // For Gemini & Anthropic, stream normalized completion or chunked output cleanly.
+    if provider == "gemini" && req.tools.as_ref().map(|t| t.is_empty()).unwrap_or(true) {
+        let api_key = settings.api_keys.gemini.trim();
+        if api_key.is_empty() {
+            let _ = tx.send(Ok(sse_error("No API key set for Gemini. Add a free key in Settings."))).await;
+            return;
+        }
+        let model = resolve_model_for(&settings, "gemini", req.model.as_deref());
+        let max_tokens = req.max_tokens.unwrap_or(1024);
+        let temp = req.temperature.unwrap_or(0.3);
+        stream_gemini_sse(&req, api_key, &model, max_tokens, temp, &cloud_client, &settings, tx).await;
+        return;
+    }
+
+    // For Gemini with tools & Anthropic, stream normalized completion cleanly.
     match complete_chat(&req, &settings, &llama, &local_client, &cloud_client).await {
         Ok(val) => {
             if let Some(choice) = val.get("choices").and_then(|c| c.get(0)) {
@@ -440,7 +453,7 @@ async fn forward_raw_sse(
                     let line = String::from_utf8_lossy(&line_bytes)
                         .trim_end_matches(&['\r', '\n'][..])
                         .to_string();
-                    if !line.is_empty() {
+                    if !line.is_empty() && line.starts_with("data:") {
                         if tx.send(Ok(format!("{line}\n\n"))).await.is_err() {
                             return;
                         }
@@ -455,10 +468,96 @@ async fn forward_raw_sse(
     }
     if !buf.is_empty() {
         let tail = String::from_utf8_lossy(&buf).trim().to_string();
-        if !tail.is_empty() {
+        if !tail.is_empty() && tail.starts_with("data:") {
             let _ = tx.send(Ok(format!("{tail}\n\n"))).await;
         }
     }
+}
+
+async fn stream_gemini_sse(
+    req: &ChatCompletionRequest,
+    api_key: &str,
+    model: &str,
+    max_tokens: u32,
+    temp: f32,
+    client: &reqwest::Client,
+    settings: &ProfileSettings,
+    tx: mpsc::Sender<Result<String, std::convert::Infallible>>,
+) {
+    let (clean_model, body) = build_gemini_body(req, model, max_tokens, temp, settings);
+    let url = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:streamGenerateContent?alt=sse"
+    );
+    let resp = match client
+        .post(&url)
+        .header("x-goog-api-key", api_key)
+        .json(&body)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = tx.send(Ok(sse_error(&scrub_keys(&format!("Gemini stream failed: {e}"), settings)))).await;
+            return;
+        }
+    };
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let txt = resp.text().await.unwrap_or_default();
+        let _ = tx.send(Ok(sse_error(&scrub_keys(&format!("Gemini HTTP {code}: {txt}"), settings)))).await;
+        return;
+    }
+
+    let mut stream = resp.bytes_stream();
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(bytes) => {
+                buf.extend_from_slice(&bytes);
+                while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                    let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
+                    let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
+                    let Some(raw_json) = line.strip_prefix("data:").map(str::trim) else {
+                        continue;
+                    };
+                    if raw_json.is_empty() || raw_json == "[DONE]" {
+                        continue;
+                    }
+                    let Ok(val) = serde_json::from_str::<Value>(raw_json) else {
+                        continue;
+                    };
+                    if let Some(parts) = val.pointer("/candidates/0/content/parts").and_then(|v| v.as_array()) {
+                        let mut text_chunk = String::new();
+                        for p in parts {
+                            if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
+                                text_chunk.push_str(t);
+                            }
+                        }
+                        if !text_chunk.is_empty() {
+                            let chunk = json!({
+                                "id": "dash-gemini-stream",
+                                "object": "chat.completion.chunk",
+                                "model": format!("gemini/{clean_model}"),
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": { "content": text_chunk },
+                                    "finish_reason": null
+                                }]
+                            });
+                            if tx.send(Ok(format!("data: {chunk}\n\n"))).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(Ok(sse_error(&scrub_keys(&format!("Gemini stream read error: {e}"), settings)))).await;
+                return;
+            }
+        }
+    }
+    let _ = tx.send(Ok("data: [DONE]\n\n".to_string())).await;
 }
 
 fn sse_error(message: &str) -> String {

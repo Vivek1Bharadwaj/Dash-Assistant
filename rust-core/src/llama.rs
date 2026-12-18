@@ -388,7 +388,7 @@ impl LlamaRunner {
             "-ub",
             "256",
             "--cache-ram",
-            "0",
+            "128",
             "-ctk",
             "q8_0",
             "-ctv",
@@ -435,8 +435,9 @@ impl LlamaRunner {
 
         let base_url = format!("https://127.0.0.1:{port}");
         let health_url = format!("{base_url}/health");
-        for _ in 0..80 {
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        for attempt in 0..110 {
+            let step_ms = if attempt < 15 { 80 } else { 150 };
+            tokio::time::sleep(std::time::Duration::from_millis(step_ms)).await;
             {
                 let mut inner = self.inner.lock().await;
                 Self::reap_if_exited(&mut inner);

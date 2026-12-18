@@ -328,6 +328,24 @@ enum RuntimeSelfTest {
         let cue2Bytes = SpeechOutputManager.renderPhraseToAudioData("Hmm, I'm working on it.", preferredVoice: synth.voiceName).count
         let humOk = cueChoicesOk && cue1Bytes > 2000 && cue2Bytes > 2000
 
+        let unloadLockOk = !AppDelegate.shouldAllowBackgroundLocalWarm(
+                provider: "local", installed: true, running: false, downloading: false, alreadyAutoWarmed: false, manuallyUnloaded: true
+            )
+            && !AppDelegate.shouldAllowProactiveEvaluation(
+                provider: "local", proactiveEnabled: true, modelInstalled: true, modelRunning: false, manuallyUnloaded: false
+            )
+            && !AppDelegate.shouldAllowProactiveEvaluation(
+                provider: "local", proactiveEnabled: true, modelInstalled: true, modelRunning: true, manuallyUnloaded: true
+            )
+            && AppDelegate.shouldAllowProactiveEvaluation(
+                provider: "gemini", proactiveEnabled: true, modelInstalled: false, modelRunning: false, manuallyUnloaded: true
+            )
+        var clauseBuf = "Hello there. How can I help today"
+        let poppedClauses = SpeechOutputManager.popSpeakableClauses(from: &clauseBuf, flush: false)
+        let flushedClauses = SpeechOutputManager.popSpeakableClauses(from: &clauseBuf, flush: true)
+        let streamClauseOk = poppedClauses == ["Hello there."] && flushedClauses == ["How can I help today"]
+        let lightningSvgOk = !KnotLightningCircleShape().path(in: CGRect(x: 0, y: 0, width: 15, height: 15)).isEmpty
+
         let legacySettingsJson = #"{"provider":"local"}"#.data(using: .utf8)!
         let decodedDefaults = try? JSONDecoder().decode(AppSettings.self, from: legacySettingsJson)
         let settingsDefaultOk = (decodedDefaults?.hideDockIcon == true) && (decodedDefaults?.proactiveIntervalSec == 40)
@@ -394,10 +412,13 @@ enum RuntimeSelfTest {
             && pillIdleOk
             && speechSanitizeOk
             && humOk
+            && unloadLockOk
+            && streamClauseOk
+            && lightningSvgOk
             && settingsDefaultOk
             && footprintOk
             && echoFilteredOk
-        print("verifyLogic: alive=\(aliveToggled) ptt=(\(pttStarted),\(pttEnded)) locked=\(lockedToggled) cancel=\(cancelled) space=\(spaced) wake=\(wakeOk) brand=\(brandOk) smartModel=\(smartModelOk) migrate=\(migrationOk) vad=\(vadOk) voice=(\(synth.voiceName),\(synth.bytes)B) shiftGuard=\(shiftBlockedOk) dualOpt=\(dualReleaseLeft) knot=\(knotLayoutOk) knotRoam=\(knotRoamTargetOk) knotDrag=\(knotDragOk) pillIdle=\(pillIdleOk) speechSan=\(speechSanitizeOk) cues=\(humOk)(\(cue1Bytes)B,\(cue2Bytes)B) defaults=\(settingsDefaultOk) memMB=\(selfFootprintMb) echo=\(echoFilteredOk) => \(passed)")
+        print("verifyLogic: alive=\(aliveToggled) ptt=(\(pttStarted),\(pttEnded)) locked=\(lockedToggled) cancel=\(cancelled) space=\(spaced) wake=\(wakeOk) brand=\(brandOk) smartModel=\(smartModelOk) migrate=\(migrationOk) vad=\(vadOk) voice=(\(synth.voiceName),\(synth.bytes)B) shiftGuard=\(shiftBlockedOk) dualOpt=\(dualReleaseLeft) knot=\(knotLayoutOk) knotRoam=\(knotRoamTargetOk) knotDrag=\(knotDragOk) pillIdle=\(pillIdleOk) speechSan=\(speechSanitizeOk) cues=\(humOk)(\(cue1Bytes)B,\(cue2Bytes)B) unloadLock=\(unloadLockOk) streamClause=\(streamClauseOk) svg=\(lightningSvgOk) defaults=\(settingsDefaultOk) memMB=\(selfFootprintMb) echo=\(echoFilteredOk) => \(passed)")
         return passed
     }
 
@@ -569,6 +590,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var isPolling = false
     private var hasAutoTriggeredModelDownload = false
     private var hasAutoWarmedLocalModel = false
+    private var userManuallyUnloadedModel = false
+    private var isUnloadingModel = false
     private var errorResetTask: Task<Void, Never>?
     private var doneResetTask: Task<Void, Never>?
     private var thinkingCueTask: Task<Void, Never>?
@@ -1034,6 +1057,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
+        audioManager.onAssistantSpeechCommitted = { [weak self] in
+            guard let self, !self.isTurnBusy, !self.isDictating else { return }
+            self.doneResetTask?.cancel()
+            self.errorResetTask?.cancel()
+            self.appState.knotState = .thinking
+            self.scheduleThinkingCueIfNeeded()
+        }
+
+        audioManager.onAssistantUtteranceDiscarded = { [weak self] in
+            guard let self, !self.isTurnBusy, !self.isDictating else { return }
+            self.cancelThinkingCue()
+            if self.appState.knotState == .thinking {
+                self.appState.knotState = .idle
+            }
+        }
+
         audioManager.onWakeInterruptDetected = { [weak self] _ in
             guard let self else { return }
             self.speechManager.stop()
@@ -1058,8 +1097,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    nonisolated static func shouldAllowBackgroundLocalWarm(
+        provider: String,
+        installed: Bool,
+        running: Bool,
+        downloading: Bool,
+        alreadyAutoWarmed: Bool,
+        manuallyUnloaded: Bool
+    ) -> Bool {
+        provider == "local" && installed && !running && !downloading && !alreadyAutoWarmed && !manuallyUnloaded
+    }
+
+    nonisolated static func shouldAllowProactiveEvaluation(
+        provider: String,
+        proactiveEnabled: Bool,
+        modelInstalled: Bool,
+        modelRunning: Bool,
+        manuallyUnloaded: Bool
+    ) -> Bool {
+        guard proactiveEnabled else { return false }
+        if provider == "local" {
+            return modelInstalled && modelRunning && !manuallyUnloaded
+        }
+        return true
+    }
+
     private func autoEnsureLocalModelIfNeeded() {
-        guard appState.settings.provider == "local", let st = appState.modelStatus else { return }
+        guard appState.settings.provider == "local",
+              !userManuallyUnloadedModel,
+              let st = appState.modelStatus else { return }
         if !st.installed && !st.downloading && !hasAutoTriggeredModelDownload {
             hasAutoTriggeredModelDownload = true
             Task { @MainActor [weak self] in
@@ -1068,10 +1134,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         } else if st.downloading && fastDownloadTask == nil {
             scheduleFastDownloadProgressPoll()
-        } else if st.installed && !st.running && !st.downloading && !hasAutoWarmedLocalModel {
-            // Pre-warm llama-server in the background on startup so the first local turn avoids 3-6s cold load.
+        } else if Self.shouldAllowBackgroundLocalWarm(
+            provider: appState.settings.provider,
+            installed: st.installed,
+            running: st.running,
+            downloading: st.downloading,
+            alreadyAutoWarmed: hasAutoWarmedLocalModel,
+            manuallyUnloaded: userManuallyUnloadedModel
+        ) {
+            // Warm once per launch when Local is active; never auto-reload after Unload until explicit user AI input or Wake.
             hasAutoWarmedLocalModel = true
-            Task { try? await coreClient.ensureModel() }
+            Task { @MainActor [weak self] in
+                try? await self?.coreClient.ensureModel()
+                if let latest = try? await self?.coreClient.fetchModelStatus(),
+                   let self, !self.userManuallyUnloadedModel {
+                    self.appState.modelStatus = latest
+                }
+            }
         }
     }
 
@@ -1099,7 +1178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 async let stTask = try? self.coreClient.fetchModelStatus()
                 async let rustOkTask = self.coreClient.healthRust()
                 async let pyOkTask = self.coreClient.healthPython()
-                if let st = await stTask {
+                if let st = await stTask, !self.isUnloadingModel {
                     self.appState.modelStatus = st
                     self.autoEnsureLocalModelIfNeeded()
                 }
@@ -1109,21 +1188,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
-        // Proactive screen-aware voice commentary (~40s default on screen change) with zero concurrent model overhead.
+        // Proactive screen-aware voice commentary (~40s default on screen change); never wakes an unloaded local model.
         proactiveWatcher.start(
             checkIntervalSec: 12.0,
             cooldownSec: TimeInterval(appState.settings.proactiveIntervalSec)
         ) { [weak self] activeApp, winTitle in
             guard let self,
                   self.appState.pythonReady,
-                  self.appState.settings.proactive,
                   !self.isTurnBusy,
                   !self.isDictating,
                   !self.speechManager.isSpeaking,
+                  Self.shouldAllowProactiveEvaluation(
+                      provider: self.appState.settings.provider,
+                      proactiveEnabled: self.appState.settings.proactive,
+                      modelInstalled: self.appState.modelStatus?.installed ?? false,
+                      modelRunning: self.appState.modelStatus?.running ?? false,
+                      manuallyUnloaded: self.userManuallyUnloadedModel
+                  ),
                   CGPreflightScreenCaptureAccess() else { return nil }
-            if self.appState.settings.provider == "local" && !(self.appState.modelStatus?.installed ?? false) {
-                return nil
-            }
             let ocrRes = await self.screenOCRService.captureAndOCR(promptIfMissing: false)
             guard ocrRes.ok, !ocrRes.text.isEmpty else { return nil }
             let fingerprint = "\(ocrRes.activeApp)::\(ocrRes.windowTitle)::\(ocrRes.text.prefix(400))::\(ocrRes.text.count)"
@@ -1288,9 +1370,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         speechManager.stopThinkingCue()
     }
 
+    @MainActor
+    private final class StreamTurnAccumulator {
+        var speechSession: UInt64?
+        var streamedText = ""
+        var speechBuf = ""
+        var enqueuedClauses = 0
+    }
+
     private func handleUserTurn(text: String, mode: String, spokenOutput: Bool) async {
         guard !isTurnBusy else { return }
         isTurnBusy = true
+        if appState.settings.provider == "local" {
+            userManuallyUnloadedModel = false
+        }
         defer {
             isTurnBusy = false
             cancelThinkingCue()
@@ -1303,16 +1396,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         scheduleThinkingCueIfNeeded()
         let activeApp = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
 
+        let acc = StreamTurnAccumulator()
+
         do {
-            let res = try await coreClient.runTurn(
+            let res = try await coreClient.runTurnStream(
                 text: text,
                 mode: mode,
                 spokenOutput: spokenOutput,
                 activeApp: activeApp,
                 history: recentHistory
-            )
+            ) { [weak self] chunk in
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    if acc.streamedText.isEmpty {
+                        self.cancelThinkingCue()
+                        if spokenOutput && acc.speechSession == nil {
+                            acc.speechSession = self.speechManager.beginStreamingSession()
+                        }
+                    }
+                    acc.streamedText += chunk
+                    self.appState.bubbleText = acc.streamedText
+                    if spokenOutput, let session = acc.speechSession {
+                        acc.speechBuf += chunk
+                        let clauses = SpeechOutputManager.popSpeakableClauses(from: &acc.speechBuf, flush: false)
+                        for clause in clauses {
+                            self.speechManager.enqueueSentence(clause, session: session)
+                            acc.enqueuedClauses += 1
+                        }
+                    }
+                }
+            }
             cancelThinkingCue()
             if (res["status"] as? String) == "needs_confirmation" {
+                if acc.speechSession != nil {
+                    speechManager.stop()
+                }
                 let req = ConfirmationRequest(
                     approvalToken: (res["approval_token"] as? String) ?? "",
                     turnId: (res["turn_id"] as? String) ?? "",
@@ -1327,20 +1445,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
 
-            let reply = (res["reply"] as? String) ?? "Done."
+            let reply = (res["reply"] as? String) ?? (acc.streamedText.isEmpty ? "Done." : acc.streamedText)
             appState.bubbleText = reply
             recentHistory.append(["role": "user", "content": text])
             recentHistory.append(["role": "assistant", "content": reply])
             if recentHistory.count > 12 { recentHistory.removeFirst(recentHistory.count - 12) }
 
-            let startedSpeech = spokenOutput ? speechManager.speak(reply) : false
+            var startedSpeech = false
+            if spokenOutput {
+                if let session = acc.speechSession {
+                    if acc.enqueuedClauses == 0 && acc.streamedText.isEmpty {
+                        speechManager.enqueueSentence(reply, session: session)
+                    } else {
+                        for tail in SpeechOutputManager.popSpeakableClauses(from: &acc.speechBuf, flush: true) {
+                            speechManager.enqueueSentence(tail, session: session)
+                        }
+                    }
+                    speechManager.finishStreamingSession(session)
+                    startedSpeech = speechManager.isSpeaking
+                } else {
+                    startedSpeech = speechManager.speak(reply)
+                }
+            }
             if !startedSpeech {
                 appState.knotState = .done
                 pillViewModel.setIdleUnlessActive()
                 scheduleDoneRecovery()
             }
-            await refreshCollectionsOnly()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let st = try? await self.coreClient.fetchModelStatus(), !self.isUnloadingModel {
+                    self.appState.modelStatus = st
+                }
+                await self.refreshCollectionsOnly()
+            }
         } catch {
+            if acc.speechSession != nil {
+                speechManager.stop()
+            }
             cancelThinkingCue()
             appState.bubbleText = error.localizedDescription
             appState.knotState = .error
@@ -1394,17 +1536,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         appState.onEnsureModel = { [weak self] in
             Task { @MainActor [weak self] in
-                try? await self?.coreClient.ensureModel()
-                if let st = try? await self?.coreClient.fetchModelStatus() {
-                    self?.appState.modelStatus = st
+                guard let self else { return }
+                self.userManuallyUnloadedModel = false
+                self.hasAutoWarmedLocalModel = true
+                try? await self.coreClient.ensureModel()
+                if let st = try? await self.coreClient.fetchModelStatus() {
+                    self.appState.modelStatus = st
+                    if st.downloading {
+                        self.scheduleFastDownloadProgressPoll()
+                    }
                 }
             }
         }
         appState.onUnloadModel = { [weak self] in
             Task { @MainActor [weak self] in
-                if let st = try? await self?.coreClient.unloadModel() {
-                    self?.appState.modelStatus = st
+                guard let self else { return }
+                self.userManuallyUnloadedModel = true
+                self.hasAutoWarmedLocalModel = true
+                self.isUnloadingModel = true
+                self.appState.modelStatus?.running = false
+                self.appState.modelStatus?.llamaRssMb = 0
+                self.appState.modelStatus?.llamaPid = nil
+                defer { self.isUnloadingModel = false }
+                if let st = try? await self.coreClient.unloadModel() {
+                    self.appState.modelStatus = st
                 }
+                await self.updateMemoryFootprintAsync()
             }
         }
         appState.onSelectProfile = { [weak self] id in
